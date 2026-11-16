@@ -1,0 +1,1010 @@
+"""Shared CVAT client for the auto-annotation tools.
+
+Everything here is annotation-type agnostic: logging in, listing and loading
+frames, the data policy, building shapes, pushing them back and clearing them
+again. The per-task model work lives in annotate.py.
+
+Extracted from autoseg.py after it had been proven against job 1020, so the
+awkward facts it encodes were learned the hard way:
+
+  * CVAT renders application/vnd.cvat+json. Asking for application/json
+    gets a 406 on every endpoint.
+  * A student role gets 403 on export (GET .../annotations?format=...) but
+    200 on PATCH .../annotations?action=create. Writing works, exporting
+    does not. They are separate permissions.
+  * Frames must not be cached off a remote host: the cohort rule is that
+    data stays on the platform.
+"""
+import getpass
+import io as _io
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+import numpy as np
+from PIL import Image
+
+CVAT_JSON = "application/vnd.cvat+json"
+LOCAL_HOSTS = ("localhost", "127.0.0.1", "[::1]", "::1")
+
+
+# --------------------------------------------------------------------------
+# auth
+# --------------------------------------------------------------------------
+
+def interactive_token(host, username=None):
+    """Swap username+password for a token, held in memory only.
+
+    getpass keeps the password off the screen, off disk and out of shell
+    history. The token lives for this process and is never written down.
+    """
+    user = username or input("CVAT username: ").strip()
+    pw = getpass.getpass("CVAT password (not echoed): ")
+    body = json.dumps({"username": user, "password": pw}).encode("utf-8")
+    req = urllib.request.Request(
+        host.rstrip("/") + "/api/auth/login", data=body, method="POST",
+        headers={"Content-Type": "application/json", "Accept": CVAT_JSON})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            key = json.load(r).get("key")
+    except urllib.error.HTTPError as e:
+        raise SystemExit("login failed: HTTP %s" % e.code)
+    if not key:
+        raise SystemExit("login succeeded but returned no token")
+    return key
+
+
+def token_for(host, username=None):
+    return os.environ.get("CVAT_TOKEN") or interactive_token(host, username)
+
+
+# --------------------------------------------------------------------------
+# transport
+# --------------------------------------------------------------------------
+
+def get(host, path, token, binary=False):
+    req = urllib.request.Request(
+        host.rstrip("/") + path,
+        headers={"Authorization": "Token " + token,
+                 "Accept": "*/*" if binary else CVAT_JSON})
+    with urllib.request.urlopen(req, timeout=120) as r:
+        return r.read() if binary else json.load(r)
+
+
+def patch(host, path, token, payload):
+    """JSON PATCH, with the server's rejection reason kept on failure.
+
+    get() deliberately does NOT do this. wait_for_frames and job_dimension
+    both poll it and catch HTTPError to decide whether to keep waiting, so
+    turning its failures into SystemExit would break them.
+    """
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        host.rstrip("/") + path, data=data, method="PATCH",
+        headers={"Authorization": "Token " + token,
+                 "Content-Type": "application/json", "Accept": CVAT_JSON})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        raise SystemExit("PATCH %s failed: %s" % (path, http_detail(e)))
+
+
+def http_detail(err):
+    """The server's explanation for an HTTPError, or a bare status line.
+
+    urllib raises HTTPError carrying the response body, and that body is where
+    CVAT puts the reason a request was rejected. Letting the exception print
+    itself throws it away and leaves 'HTTP Error 400: Bad Request', which says
+    nothing about which field was wrong.
+    """
+    # Deliberately broad, and this is the one place it is right. This function
+    # runs while another failure is already being reported, so if it raises it
+    # replaces a real error with a confusing secondary one. Narrowing it would
+    # risk exactly what it exists to prevent. test_geometry feeds it hostile
+    # objects to prove it cannot raise.
+    try:
+        body = err.read().decode("utf-8", "replace").strip()
+    except Exception:                                    # noqa: BLE001
+        body = ""
+    if len(body) > 600:
+        body = body[:600] + "..."
+    return "HTTP %s %s%s" % (getattr(err, "code", "?"),
+                             getattr(err, "reason", ""),
+                             (": " + body) if body else "")
+
+
+def post(host, path, token, payload):
+    """JSON POST, with the server's rejection reason kept on failure."""
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        host.rstrip("/") + path, data=data, method="POST",
+        headers={"Authorization": "Token " + token,
+                 "Content-Type": "application/json", "Accept": CVAT_JSON})
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        raise SystemExit("POST %s failed: %s" % (path, http_detail(e)))
+
+
+# --------------------------------------------------------------------------
+# data policy
+# --------------------------------------------------------------------------
+
+def is_local_host(host):
+    netloc = host.split("//", 1)[-1].split("/", 1)[0].split(":")[0]
+    return netloc in LOCAL_HOSTS or netloc.endswith(".localhost")
+
+
+def enforce_data_policy(host, cache, out, allow_copy, preview=None):
+    """Refuse to put a remote platform's data on this machine.
+
+    Against your own local CVAT nothing is restricted. Against any other host
+    pixels and derived annotations stay on the server: use push. The opt-out
+    is deliberate and has to be typed. A preview picture is both at once, the
+    platform's pixels with annotations drawn on them, so it is refused too;
+    a preview window (--show) writes nothing and is not.
+    """
+    if is_local_host(host) or allow_copy:
+        return
+    bad = []
+    if cache:
+        bad.append("--cache would copy images from %s onto this machine" % host)
+    if out:
+        bad.append("--out would write annotations derived from %s onto this machine" % host)
+    if preview:
+        bad.append("--preview would write pictures of %s's frames onto this machine "
+                   "(--show displays them without writing anything)" % host)
+    if not bad:
+        return
+    for b in bad:
+        print("REFUSED: " + b, file=sys.stderr)
+    print("", file=sys.stderr)
+    print("%s is not a local host, so its data stays on it." % host, file=sys.stderr)
+    print("Use --push to send results straight back to the platform.", file=sys.stderr)
+    print("If your programme does permit a local copy, pass --allow-local-copy.", file=sys.stderr)
+    raise SystemExit(2)
+
+
+# --------------------------------------------------------------------------
+# frames
+# --------------------------------------------------------------------------
+
+def fetch_frames(host, token, job_id, quality="compressed", cache_dir=None):
+    """List a job's frames. Pixels load on demand and, by default, never hit disk."""
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+    meta = get(host, "/api/jobs/%d/data/meta" % job_id, token)
+    out = []
+    for i, f in enumerate(meta.get("frames", [])):
+        def loader(idx=i):
+            dest = os.path.join(cache_dir, "%04d.jpg" % idx) if cache_dir else None
+            if dest and os.path.exists(dest):
+                return Image.open(dest).convert("RGB")
+            blob = get(host,
+                       "/api/jobs/%d/data?type=frame&quality=%s&number=%d"
+                       % (job_id, quality, idx), token, binary=True)
+            if dest:
+                with open(dest, "wb") as fh:
+                    fh.write(blob)
+            return Image.open(_io.BytesIO(blob)).convert("RGB")
+        out.append({"index": i, "name": f["name"], "width": f["width"],
+                    "height": f["height"], "load": loader})
+    return out
+
+
+def local_frames(image_dir):
+    exts = (".jpg", ".jpeg", ".png")
+    names = sorted(n for n in os.listdir(image_dir) if n.lower().endswith(exts))
+    out = []
+    for i, n in enumerate(names):
+        p = os.path.join(image_dir, n)
+        with Image.open(p) as im:
+            w, h = im.size
+        out.append({"index": i, "name": n, "width": w, "height": h,
+                    "load": (lambda q=p: Image.open(q).convert("RGB"))})
+    return out
+
+
+# --------------------------------------------------------------------------
+# labels and shapes
+# --------------------------------------------------------------------------
+
+def label_ids(host, token, job_id):
+    res = get(host, "/api/labels?job_id=%d&page_size=500" % job_id, token)
+    return {l["name"]: l["id"] for l in res.get("results", [])}
+
+
+def label_info(host, token, job_id):
+    """Full label records, so a caller can see type and skeleton sublabels."""
+    res = get(host, "/api/labels?job_id=%d&page_size=500" % job_id, token)
+    return res.get("results", [])
+
+
+# --------------------------------------------------------------------------
+# creating a task
+#
+# Only the check harnesses need these: the adapters annotate jobs that already
+# exist. They live here rather than in one of the harnesses because both of
+# them need the same three steps and had grown their own near-identical copies.
+# --------------------------------------------------------------------------
+
+def build_labels(names, label_type):
+    """Label records for a new task, one per name, each a distinct colour.
+
+    Pure, so it is the part worth testing: the POST that follows is a single
+    call whose behaviour belongs to the server.
+    """
+    out = []
+    for i, n in enumerate(sorted(names)):
+        out.append({"name": n, "type": label_type, "attributes": [],
+                    "color": "#%02x%02x%02x" % (((i * 97) % 200) + 40,
+                                                ((i * 53) % 200) + 40,
+                                                ((i * 29) % 200) + 40)})
+    return out
+
+
+def create_task(host, token, name, label_names, label_type, labels=None):
+    """Make an empty task and return its id. Data is uploaded separately.
+
+    `labels` takes a prebuilt label list and ignores label_names/label_type.
+    A skeleton label cannot be built by build_labels: it carries sublabels
+    and an SVG template rather than being one flat record.
+    """
+    if labels is None:
+        if not label_names:
+            raise ValueError("a task needs at least one label")
+        labels = build_labels(label_names, label_type)
+    if not labels:
+        raise ValueError("a task needs at least one label")
+    res = post(host, "/api/tasks", token, {"name": name, "labels": labels})
+    return res["id"]
+
+
+def rle_encode(flat):
+    """Run lengths for a flat 0/1 sequence, in CVAT's convention.
+
+    The sequence ALWAYS starts with a run of zeros, so a mask whose first
+    pixel is set gets a leading zero-length run. That is not a quirk to
+    tidy away: the decoder reads runs as alternating off/on starting at off,
+    and dropping the empty first run inverts the entire mask.
+
+    Taken from CVAT's own MaskConverter.rle
+    (dataset_manager/formats/transformations.py), not reinvented.
+    """
+    out, prev, run = [], 0, 0
+    for v in flat:
+        v = 1 if v else 0
+        if v == prev:
+            run += 1
+        else:
+            out.append(run)
+            prev, run = v, 1
+    out.append(run)
+    return out
+
+
+def rle_decode(points, strict=True):
+    """A CVAT mask back to a (bool array, left, top). The encoder's oracle.
+
+    This exists to be the independent check on rle_encode: encode a mask,
+    decode it, compare pixel for pixel. Without a decoder the encoder can
+    only be tested against itself, which proves nothing, and a wrong mask is
+    not something CVAT refuses -- it draws it, in the wrong place.
+    """
+    if len(points) < 5:
+        raise ValueError("a mask needs at least one run plus four bounds, "
+                         "got %d value(s)" % len(points))
+    left, top, right, bottom = (int(v) for v in points[-4:])
+    if right < left or bottom < top:
+        raise ValueError("mask bounds are inside out: (%d, %d) to (%d, %d)"
+                         % (left, top, right, bottom))
+    w, h = right - left + 1, bottom - top + 1
+    runs = [int(v) for v in points[:-4]]
+    if strict and sum(runs) != w * h:
+        raise ValueError(
+            "mask runs sum to %d but its %dx%d box holds %d pixel(s). The "
+            "runs and the bounds disagree, so the mask would land in the "
+            "wrong place" % (sum(runs), w, h, w * h))
+    flat = np.zeros(w * h, dtype=bool)
+    pos, value = 0, False
+    for run in runs:
+        if value and run:
+            flat[pos:pos + run] = True
+        pos += run
+        value = not value
+    # Row-major over the tight crop. CVAT proves this itself by handing the
+    # data to COCO's COLUMN-major decoder with the size swapped to (w, h)
+    # and transposing afterwards.
+    return flat.reshape(h, w), left, top
+
+
+def mask_bbox(binary):
+    """(left, top, right, bottom), inclusive, of the set pixels. None if empty."""
+    arr = np.asarray(binary).astype(bool)
+    rows = np.flatnonzero(arr.any(axis=1))
+    cols = np.flatnonzero(arr.any(axis=0))
+    if not len(rows) or not len(cols):
+        return None
+    return int(cols[0]), int(rows[0]), int(cols[-1]), int(rows[-1])
+
+
+def mask_shape(label_id, frame, binary, z_order=0):
+    """A CVAT mask shape from a full-frame boolean array.
+
+    points = [run lengths over the tight crop] + [left, top, right, bottom],
+    the bounds INCLUSIVE. Cropping is not an optimisation: CVAT reads the
+    runs as covering exactly the box, so the two have to agree exactly.
+    """
+    arr = np.asarray(binary).astype(bool)
+    if arr.ndim != 2:
+        raise ValueError("a mask needs a 2-D array, got shape %r" % (arr.shape,))
+    box = mask_bbox(arr)
+    if box is None:
+        raise ValueError("this mask has no set pixels, so there is no shape "
+                         "to draw and no box to put it in")
+    left, top, right, bottom = box
+    tight = arr[top:bottom + 1, left:right + 1]
+    runs = rle_encode(tight.reshape(-1))
+    return _shape(label_id, frame, "mask",
+                  [float(v) for v in runs]
+                  + [float(left), float(top), float(right), float(bottom)],
+                  z_order=z_order)
+
+
+def skeleton_svg(joints, edges, positions):
+    """The SVG template CVAT stores for a skeleton label.
+
+    Format taken from CVAT's own fixture
+    (dataset_manager/tests/assets/tasks.json), not invented: a <line> per
+    edge carrying data-node-from / data-node-to, then a <circle> per joint
+    carrying data-node-id and data-label-name. Edges are written FIRST so
+    they draw underneath the nodes.
+
+    THE NAMES ARE THE JOIN. CVAT rewrites data-label-name="nose" into
+    data-label-id="<id>" once it has created the sublabels
+    (serializers.py, create_labels), so the template refers to joints by
+    name and nothing here needs an id that does not exist yet.
+
+    Coordinates are a template space of roughly 0..100, used only to draw
+    the little figure in the label editor. They have nothing to do with
+    image pixels.
+    """
+    parts = []
+    for a, b in edges:
+        (x1, y1), (x2, y2) = positions[a], positions[b]
+        parts.append(
+            '<line x1="%g" y1="%g" x2="%g" y2="%g" stroke="black" '
+            'data-type="edge" data-node-from="%d" stroke-width="0.5" '
+            'data-node-to="%d"></line>' % (x1, y1, x2, y2, a + 1, b + 1))
+    for i, name in enumerate(joints):
+        x, y = positions[i]
+        parts.append(
+            '<circle r="1.5" stroke="black" fill="#b3b3b3" cx="%g" cy="%g" '
+            'stroke-width="0.1" data-type="element node" data-element-id="%d" '
+            'data-node-id="%d" data-label-name="%s"></circle>'
+            % (x, y, i + 1, i + 1, name))
+    return "".join(parts)
+
+
+def skeleton_label(name, joints, edges, positions, color="#32b7fa"):
+    """One skeleton label: a parent, a sublabel per joint, and the template."""
+    if len(positions) != len(joints):
+        raise ValueError("%d joint(s) but %d position(s)"
+                         % (len(joints), len(positions)))
+    for a, b in edges:
+        if not (0 <= a < len(joints) and 0 <= b < len(joints)):
+            raise ValueError("edge (%r, %r) is outside the %d joints"
+                             % (a, b, len(joints)))
+    return {"name": name, "type": "skeleton", "color": color,
+            "attributes": [],
+            "sublabels": [{"name": j, "type": "points", "attributes": []}
+                          for j in joints],
+            "svg": skeleton_svg(joints, edges, positions)}
+
+
+def skeleton_element(label_id, frame, x, y, outside=False, occluded=False):
+    """One joint of a skeleton: a points shape bound to its own sublabel.
+
+    `outside` is how a joint the model could not see is recorded. A skeleton
+    keeps every element whatever happens, because the elements are what tie
+    the shape to its sublabels; a missing joint is marked absent rather than
+    dropped, and dropping it instead changes which joint is which.
+    """
+    return {"type": "points", "label_id": int(label_id), "frame": int(frame),
+            "points": [float(x), float(y)], "occluded": bool(occluded),
+            "outside": bool(outside), "z_order": 0, "rotation": 0.0,
+            "group": 0, "source": "auto", "attributes": []}
+
+
+def skeleton(label_id, frame, elements):
+    """A skeleton shape: no geometry of its own, one element per joint."""
+    if not elements:
+        raise ValueError("a skeleton needs at least one element")
+    return {"type": "skeleton", "label_id": int(label_id), "frame": int(frame),
+            "points": [], "occluded": False, "outside": False, "z_order": 0,
+            "rotation": 0.0, "group": 0, "source": "auto", "attributes": [],
+            "elements": list(elements)}
+
+
+def skeleton_label_ids(host, token, job_id, name):
+    """(parent label id, {joint name: sublabel id}) for a skeleton label.
+
+    The labels endpoint returns top-level labels with their sublabels nested,
+    so a sublabel id cannot be found by name alone: two skeletons in one task
+    can both have a joint called 'nose'.
+    """
+    res = get(host, "/api/labels?job_id=%d&page_size=500" % job_id, token)
+    for l in res.get("results", []):
+        if l["name"] == name and l.get("type") == "skeleton":
+            subs = {s["name"]: s["id"] for s in l.get("sublabels", [])}
+            return l["id"], subs
+    raise SystemExit("job %d has no skeleton label called %r. Labels here: %s"
+                     % (job_id, name,
+                        ", ".join(sorted(l["name"] for l
+                                         in res.get("results", [])))))
+
+
+def upload_task_files(host, token, task_id, paths):
+    """Attach several files to a task in one request. CVAT infers 2d or 3d.
+
+    THE FRAME ORDER IS THE SORTED ORDER OF THE FILE NAMES, not the order they
+    are passed here: sorting_method is lexicographical. That is safe for
+    f000.png..f019.png and quietly wrong for 1.png..20.png, which sorts as
+    1, 10, 11, ..., 2, 20, 3. For a per-frame task that only mislabels which
+    frame is which; for a TRACK it scrambles the motion the tracker was
+    reasoning about, and nothing anywhere reports it.
+
+    requests is imported here rather than at the top of the module so the
+    adapters, which never upload anything, keep working without it.
+    """
+    import mimetypes
+    import requests
+    if not paths:
+        raise ValueError("no files to upload")
+    handles, files = [], {}
+    try:
+        for i, p in enumerate(paths):
+            fh = open(p, "rb")
+            handles.append(fh)
+            ctype = mimetypes.guess_type(p)[0] or "application/octet-stream"
+            files["client_files[%d]" % i] = (os.path.basename(p), fh, ctype)
+        r = requests.post(
+            host.rstrip("/") + "/api/tasks/%d/data" % task_id,
+            headers={"Authorization": "Token " + token, "Accept": CVAT_JSON},
+            data={"image_quality": 100, "use_zip_chunks": "true",
+                  "use_cache": "true", "sorting_method": "lexicographical"},
+            files=files, timeout=1800)
+    finally:
+        for fh in handles:
+            fh.close()
+    if r.status_code >= 400:
+        raise SystemExit("upload of %d file(s) to task %d failed: HTTP %s: %s"
+                         % (len(paths), task_id, r.status_code, r.text[:600]))
+    return r
+
+
+def upload_task_data(host, token, task_id, path, content_type):
+    """Attach one file to a task. Kept for the single-file callers."""
+    return upload_task_files(host, token, task_id, [path])
+
+
+def verify_tracks(host, token, job_id):
+    """Read TRACKS back from the server rather than trusting our own log.
+
+    verify_push counts shapes, so on a job holding only tracks it reports
+    zero and looks like a failed push. Worse the other way round: a track
+    posted into the shapes array would make verify_push report a healthy
+    number while the job has no identities in it at all.
+    """
+    ann = get(host, "/api/jobs/%d/annotations" % job_id, token)
+    tracks = ann.get("tracks", [])
+    frames, terminated, spans = set(), 0, []
+    by_label = {}
+    for t in tracks:
+        shp = t.get("shapes", [])
+        fr = [s["frame"] for s in shp]
+        frames.update(fr)
+        if shp and shp[-1].get("outside"):
+            terminated += 1
+        if fr:
+            spans.append(max(fr) - min(fr) + 1)
+        by_label[t.get("label_id")] = by_label.get(t.get("label_id"), 0) + 1
+    return {"tracks": len(tracks),
+            "tracked_shapes": sum(len(t.get("shapes", [])) for t in tracks),
+            "loose_shapes": len(ann.get("shapes", [])),
+            "frames_covered": len(frames),
+            "terminated": terminated,
+            "spans": sorted(spans, reverse=True)[:12],
+            "by_label_id": by_label}
+
+
+def cleanup_hint(host, task_id):
+    """What to do with the task a check harness just created. Pure.
+
+    Every localcheck run leaves a task behind, and nothing used to say so, so
+    they pile up unnoticed in whoever's local CVAT.
+
+    There is deliberately NO --cleanup flag that deletes it. Deleting a task
+    removes its data and annotations, and a tool that makes that one keystroke
+    away is a design decision its owner should approve before it exists rather
+    than discover afterwards. Saying clearly what was created, and how to
+    remove it, solves the part that was actually broken: not knowing.
+    """
+    return [
+        "this run created task %d and left it there." % task_id,
+        "check harness tasks are named 'localcheck...', so they are easy to"
+        " find together at %s/tasks" % host.rstrip("/"),
+        "remove one from the CVAT UI: open the task, Actions, Delete.",
+    ]
+
+
+def wait_for_frames(host, token, task_id, timeout_s=600, poll_s=3.0):
+    """Block until the task has frames. A file CVAT cannot parse ends here."""
+    import time
+    deadline = time.time() + timeout_s
+    last = None
+    while time.time() < deadline:
+        try:
+            meta = get(host, "/api/tasks/%d/data/meta" % task_id, token)
+            if meta.get("frames"):
+                return meta
+        except urllib.error.HTTPError as e:
+            last = http_detail(e)
+        except urllib.error.URLError as e:
+            last = str(e.reason)
+        time.sleep(poll_s)
+    raise SystemExit("task %d never produced frames within %gs (last: %s). "
+                     "A file CVAT cannot parse fails exactly like this."
+                     % (task_id, timeout_s, last))
+
+
+def job_dimension(host, token, job_id):
+    """'2d', '3d', or None if it cannot be determined.
+
+    This exists for one reason. CVAT uses a single shape type named 'cuboid'
+    for two incompatible 16-float layouts: eight projected image corners in a
+    2D task, and (position, rotation, scale, seven zeros) in a 3D point-cloud
+    task. Nothing in the API rejects the wrong one. Send image corners to a 3D
+    job and the server stores them happily, reading pixel coordinates as metres
+    and placing the box far outside the scene. The write succeeds, so there is
+    no error for anyone to notice.
+
+    Returns None rather than raising. A caller should treat 'unknown' as a loud
+    warning, never as permission.
+    """
+    try:
+        job = get(host, "/api/jobs/%d" % job_id, token)
+        task_id = job.get("task_id")
+        if task_id is None:
+            return None
+        return get(host, "/api/tasks/%d" % task_id, token).get("dimension")
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        # Narrow on purpose. Catching everything here would swallow a bug in
+        # this file as well: a NameError or an AttributeError would return
+        # None, which the caller downgrades to a warning, and the run would
+        # continue against a job whose dimension was never actually checked.
+        # OSError covers URLError and HTTPError and socket timeouts; ValueError
+        # covers a JSON body that will not parse; KeyError and TypeError cover
+        # a response whose shape has changed.
+        print("could not read the dimension of job %d: %s"
+              % (job_id, type(e).__name__), file=sys.stderr)
+        return None
+
+
+def dimension_verdict(dim, task_name, shape):
+    """Why this task must not be written to a job of this dimension, or None.
+
+    Pure, so the rule can be tested without a server. dim is '2d', '3d', or
+    None when it could not be read.
+
+    EVERY adapter writes 2D image geometry, the cuboid one included: it emits
+    CVAT's eight-projected-corner layout, not the 3D position/rotation/scale
+    one. A 3D point-cloud job therefore has nothing it can correctly receive
+    yet, and the hazard is that the server does not object. It reads image
+    pixel coordinates as metres and places the shape far outside the scene,
+    and the write succeeds, so nobody finds out until someone opens the job.
+    """
+    if dim != "3d":
+        return None
+    if shape == "cuboid":
+        return ("task %r emits the 2D image-cuboid layout (x0,y0..x7,y7), but "
+                "a 3D point-cloud job needs (x,y,z, rx,ry,rz, sx,sy,sz, 0*7). "
+                "cvatkit.cuboid_3d builds that layout and no adapter uses it "
+                "yet." % task_name)
+    return ("task %r emits %s, which is 2D image geometry, but this is a 3D "
+            "point-cloud job." % (task_name, shape))
+
+
+def _shape(label_id, frame, stype, flat_points, **kw):
+    s = {"type": stype, "label_id": label_id, "frame": frame,
+         "points": [float(v) for v in flat_points], "group": 0,
+         "source": "auto", "occluded": False, "outside": False,
+         "z_order": 0, "rotation": 0.0, "attributes": [], "elements": []}
+    s.update(kw)
+    return s
+
+
+def polygon(label_id, frame, pts):
+    """pts: iterable of (x, y)."""
+    flat = []
+    for x, y in pts:
+        flat.extend([x, y])
+    return _shape(label_id, frame, "polygon", flat)
+
+
+def rectangle(label_id, frame, x1, y1, x2, y2, **kw):
+    return _shape(label_id, frame, "rectangle", [x1, y1, x2, y2], **kw)
+
+
+def polyline(label_id, frame, pts):
+    flat = []
+    for x, y in pts:
+        flat.extend([x, y])
+    return _shape(label_id, frame, "polyline", flat)
+
+
+def points(label_id, frame, pts):
+    flat = []
+    for x, y in pts:
+        flat.extend([x, y])
+    return _shape(label_id, frame, "points", flat)
+
+
+def cuboid(label_id, frame, pts8):
+    """pts8: eight (x, y) image-space corners in CVAT's own cuboid order.
+
+    CVAT has ONE shape type named 'cuboid' carrying TWO incompatible 16-float
+    layouts, chosen by the dimension of the task, which is easy to miss:
+
+      2D image task : (x0, y0, ... x7, y7)    eight projected corners
+                      -- cvat/apps/engine/models.py, ShapeType.CUBOID
+      3D point cloud: (x, y, z, rx, ry, rz, sx, sy, sz, then seven zeros)
+                      -- cvat/apps/dataset_manager/bindings.py, cuboid_3d
+
+    This builder writes the 2D image layout. A 3D point-cloud job needs the
+    other one and would silently accept these numbers as a position far from
+    the scene, so do not reuse it there.
+
+    Corner order, from cvat-canvas/src/typescript/cuboid.ts: the four vertical
+    edges are fl=[0,1], fr=[2,3], dr=[4,5], dl=[6,7], and index 0 of an edge is
+    the TOP point.
+    """
+    if len(pts8) != 8:
+        raise ValueError("a cuboid needs exactly 8 corners, got %d" % len(pts8))
+    flat = []
+    for x, y in pts8:
+        flat.extend([x, y])
+    return _shape(label_id, frame, "cuboid", flat)
+
+
+def cuboid_3d(label_id, frame, position, rotation, scale):
+    """A cuboid for a 3D POINT-CLOUD job. NOT interchangeable with cuboid().
+
+    Same shape type, completely different 16 floats. Layout verified in CVAT
+    source in both directions:
+
+      write  cvat/apps/dataset_manager/bindings.py:2540
+             points = (*position, *rotation, *scale, 0, 0, 0, 0, 0, 0, 0)
+      read   the same file at :2328
+             position, rotation, scale = points[0:3], points[3:6], points[6:9]
+
+    position, rotation and scale are each three numbers, in the point cloud's
+    own coordinate frame. The trailing seven zeros are reserved.
+
+    The layout is what the source fixes. What the three triples MEAN it does
+    not say, so that was settled by experiment: a synthetic cloud holding
+    box-shaped point clusters at poses chosen in advance, pushed to a real
+    CVAT 2.74.1 3D job and looked at (task 18, job 17).
+
+      scale    FULL extent along each axis, not a half extent. CVAT's own size
+               fields read a scale of [4.5, 1.8, 1.5] back as length 4.5,
+               width 1.8, height 1.5, which is what the cluster was built to.
+      position the box CENTRE, not its base. The Side and Front projections
+               put the points vertically centred in the box; a base-referenced
+               position would sit half a height out.
+      rotation radians per axis, with rotation[2] an in-plane yaw, POSITIVE
+               sense, right-handed about z. Settled by pushing the negated
+               value on its own against a cluster built at +45 degrees
+               (task 19): the -45 box lands across the cluster at a right
+               angle rather than around it, so no sign flip is wanted. For
+               contrast the +45 box fills cleanly in all three projections.
+    """
+    for name, v in (("position", position), ("rotation", rotation),
+                    ("scale", scale)):
+        if len(v) != 3:
+            raise ValueError("%s needs 3 numbers, got %d" % (name, len(v)))
+    flat = ([float(v) for v in position] + [float(v) for v in rotation]
+            + [float(v) for v in scale] + [0.0] * 7)
+    return _shape(label_id, frame, "cuboid", flat)
+
+
+# --------------------------------------------------------------------------
+# write / clear
+# --------------------------------------------------------------------------
+
+# How many flat floats each shape type needs. A pair is (minimum, exact):
+# exact None means "at least minimum, and an even count".
+POINT_COUNTS = {
+    "rectangle": (4, 4),      # x1 y1 x2 y2
+    "ellipse": (4, 4),        # cx cy rx ty
+    "cuboid": (16, 16),       # eight image corners, or pos+rot+scale+7 zeros
+    "polygon": (6, None),     # three vertices or more
+    "polyline": (4, None),    # two vertices or more
+    "points": (2, None),      # one vertex or more
+    # A skeleton carries NO points of its own. Its geometry lives entirely in
+    # its elements, one per joint, and CVAT rejects a skeleton with any
+    # coordinates on the parent (serializers.py: num_points == 0).
+    "skeleton": (0, 0),
+}
+
+
+def validate_shapes(shapes):
+    """Check a payload before it is sent. Raises ValueError naming the shape.
+
+    This exists because CVAT answers a malformed payload with HTTP 400 and a
+    body that names a field, not which of several hundred shapes was wrong.
+    Every rule here is one a caller can get wrong by hand: a shape type CVAT
+    does not have, a points list the wrong length for its type, an odd number
+    of coordinates, a negative frame. Catching them locally turns a server
+    round trip into an immediate, specific message, and keeps the check
+    testable without a server.
+    """
+    for i, s in enumerate(shapes):
+        where = "shape %d" % i
+        _check_one_shape(s, where, need_label=True)
+        # CVAT's rule is symmetric and it rejects both halves: a skeleton
+        # needs at least one element, and nothing else may carry any.
+        els = s.get("elements") or []
+        if s["type"] == "skeleton":
+            if not els:
+                raise ValueError(
+                    "%s is a skeleton with no elements. The joints ARE the "
+                    "skeleton; a parent on its own has no geometry" % where)
+            for j, e in enumerate(els):
+                _check_one_shape(e, "%s element %d" % (where, j),
+                                 need_label=True)
+                if e["type"] == "skeleton":
+                    raise ValueError("%s element %d is itself a skeleton; "
+                                     "CVAT does not nest them" % (where, j))
+                if e["frame"] != s["frame"]:
+                    raise ValueError(
+                        "%s element %d is on frame %d but its skeleton is on "
+                        "frame %d" % (where, j, e["frame"], s["frame"]))
+        elif els:
+            raise ValueError("%s is a %s carrying %d element(s); only a "
+                             "skeleton may have them"
+                             % (where, s["type"], len(els)))
+        if s["type"] == "mask":
+            # The runs must cover the box exactly. This is the check that
+            # catches an off-by-one in the bounds, which CVAT does NOT
+            # refuse: it draws the mask, shifted, and the error only shows
+            # up as annotation somebody has to redo.
+            try:
+                rle_decode(s["points"])
+            except ValueError as e:
+                raise ValueError("%s: %s" % (where, e))
+    return len(shapes)
+
+
+def _check_one_shape(s, where, need_label):
+    """Rules shared by a standalone shape and a shape inside a track.
+
+    THE TWO CALLERS DIFFER BY EXACTLY ONE THING. A standalone shape carries
+    its own label_id. A TRACKED shape does not: the label belongs to the
+    track, and CVAT's TrackedShapeSerializer has no label field at all.
+    Demanding one anyway rejected every valid track the first time tracking
+    ran, which is what this flag is for. Reusing a validator across a
+    neighbouring schema is only safe where the schemas agree.
+    """
+    keys = ("type", "frame", "points")
+    if need_label:
+        keys += ("label_id",)
+    for key in keys:
+        if key not in s:
+            raise ValueError("%s has no %r" % (where, key))
+    stype = s["type"]
+    if stype not in POINT_COUNTS and stype not in ("mask", "skeleton"):
+        raise ValueError("%s has unknown type %r; CVAT has %s"
+                         % (where, stype,
+                            ", ".join(sorted(POINT_COUNTS)) +
+                            ", mask, skeleton"))
+    if not isinstance(s["frame"], int) or s["frame"] < 0:
+        raise ValueError("%s has frame %r; it must be a frame index"
+                         % (where, s["frame"]))
+    if "score" in s:
+        # CVAT's ScoredAnnotationSerializer bounds it to 0..1 and answers
+        # anything else with a 400 naming the field but not the shape.
+        sc = s["score"]
+        if (isinstance(sc, bool) or not isinstance(sc, (int, float))
+                or not 0.0 <= float(sc) <= 1.0):
+            raise ValueError("%s has score %r; CVAT needs a number in 0..1"
+                             % (where, sc))
+    if "z_order" in s:
+        # The seg adapters now rank z_order, and the export paints by it, so
+        # a bad value is no longer harmless. CVAT's IntegerField rejects 2.5
+        # with a 400; a numpy integer never even reaches it, because json
+        # cannot serialise one. Both are caught here, with the shape named.
+        z = s["z_order"]
+        if isinstance(z, bool) or not isinstance(z, int):
+            raise ValueError("%s has z_order %r; CVAT needs a whole number"
+                             % (where, z))
+    if stype in POINT_COUNTS:
+        n = len(s["points"])
+        low, exact = POINT_COUNTS[stype]
+        if exact is not None and n != exact:
+            raise ValueError("%s is a %s with %d coordinates; it needs "
+                             "exactly %d" % (where, stype, n, exact))
+        if exact is None and (n < low or n % 2):
+            raise ValueError("%s is a %s with %d coordinates; it needs an "
+                             "even count of at least %d"
+                             % (where, stype, n, low))
+
+
+def tracked_shape(frame, stype, points, outside=False, occluded=False,
+                  rotation=0.0, z_order=0):
+    """One keyframe of a track.
+
+    Every field here is in CVAT's TrackedShapeSerializer, which is
+    ShapeSerializer plus `id` and `frame` (cvat/apps/engine/serializers.py).
+    There is deliberately no `keyframe` key: the CVAT interface talks about
+    keyframes constantly, but the API has no such field. Sending one is
+    accepted and ignored, which is the worst of both worlds.
+    """
+    if not 0.0 <= float(rotation) <= 360.0:
+        raise ValueError("rotation %r is outside CVAT's 0..360 bound"
+                         % rotation)
+    return {"type": stype, "frame": int(frame),
+            "points": [float(v) for v in points],
+            "occluded": bool(occluded), "outside": bool(outside),
+            "z_order": int(z_order), "rotation": float(rotation),
+            "attributes": []}
+
+
+def close_track(shapes, n_frames):
+    """Append the outside marker that tells CVAT the object has gone.
+
+    THIS IS THE DETAIL THAT MAKES OR BREAKS A TRACK EXPORT. CVAT holds a
+    track's last keyframe for the whole remainder of the task, so a car that
+    leaves view on frame 12 of 300 stays annotated on all 288 frames after it
+    unless a shape with outside=True follows. Nothing errors and nothing warns;
+    the job simply fills up with boxes around empty road.
+
+    An object still visible on the final frame needs no marker and must not be
+    given one, because frame n_frames is outside the task bounds.
+    """
+    if not shapes:
+        return shapes
+    ordered = sorted(shapes, key=lambda s: s["frame"])
+    last = ordered[-1]["frame"]
+    if last >= n_frames - 1:
+        return ordered
+    tail = dict(ordered[-1])
+    tail["frame"] = last + 1
+    tail["outside"] = True
+    return ordered + [tail]
+
+
+def track(label_id, shapes, group=0):
+    """A CVAT track: one object with one identity across several frames.
+
+    The track's own `frame` is where it begins. CVAT interpolates linearly
+    between the shapes given, so supplying every frame means no interpolation
+    and supplying two means a straight line between them.
+    """
+    if not shapes:
+        raise ValueError("a track needs at least one shape")
+    ordered = sorted(shapes, key=lambda s: s["frame"])
+    return {"label_id": int(label_id), "frame": int(ordered[0]["frame"]),
+            "group": int(group), "source": "auto", "attributes": [],
+            "shapes": ordered, "elements": []}
+
+
+def validate_tracks(tracks, n_frames=None):
+    """Check a track payload before sending it. Raises ValueError, names which.
+
+    Same purpose as validate_shapes, plus the four rules that belong to tracks
+    and that CVAT will not warn about. A mixed-type track, two shapes on one
+    frame, or a missing terminator are all accepted by the server and all
+    produce a job somebody then has to fix by hand.
+    """
+    for i, t in enumerate(tracks):
+        where = "track %d" % i
+        if not t.get("shapes"):
+            raise ValueError("%s has no shapes" % where)
+        frames = [s["frame"] for s in t["shapes"]]
+        if len(set(frames)) != len(frames):
+            raise ValueError("%s has two shapes on the same frame: %s"
+                             % (where, frames))
+        if frames != sorted(frames):
+            raise ValueError("%s has its shapes out of frame order: %s"
+                             % (where, frames))
+        if t.get("frame") != frames[0]:
+            raise ValueError("%s says it starts on frame %r but its first "
+                             "shape is on frame %d"
+                             % (where, t.get("frame"), frames[0]))
+        types = {s["type"] for s in t["shapes"]}
+        if len(types) != 1:
+            raise ValueError("%s mixes shape types %s; one CVAT track carries "
+                             "exactly one type" % (where, sorted(types)))
+        for j, s in enumerate(t["shapes"]):
+            _check_one_shape(s, "%s shape %d" % (where, j), need_label=False)
+        if n_frames is not None:
+            if frames[-1] >= n_frames:
+                raise ValueError("%s has a shape on frame %d but the task has "
+                                 "only %d frames (0..%d)"
+                                 % (where, frames[-1], n_frames, n_frames - 1))
+            if frames[-1] < n_frames - 1 and not t["shapes"][-1].get("outside"):
+                raise ValueError(
+                    "%s ends on frame %d of %d and its last shape is not "
+                    "outside, so CVAT would hold this object for the %d "
+                    "frames after it. Pass the shapes through close_track()."
+                    % (where, frames[-1], n_frames,
+                       n_frames - 1 - frames[-1]))
+    return len(tracks)
+
+
+def push_tracks(host, token, job_id, tracks, n_frames=None):
+    """Additive write of tracks. A separate call from push_shapes on purpose.
+
+    A track is not a shape and does not go in the same array; the two are
+    different fields of one payload, and confusing them produces a job where
+    every object is a one-frame shape with no identity.
+    """
+    if not tracks:
+        return 0
+    try:
+        validate_tracks(tracks, n_frames)
+    except ValueError as e:
+        raise SystemExit("refusing to push to job %d: %s. Nothing was sent."
+                         % (job_id, e))
+    patch(host, "/api/jobs/%d/annotations?action=create" % job_id, token,
+          {"shapes": [], "tags": [], "tracks": tracks})
+    return len(tracks)
+
+
+def push_shapes(host, token, job_id, shapes):
+    """Additive write, the same call the CVAT editor makes when you hit Save."""
+    if not shapes:
+        return 0
+    try:
+        validate_shapes(shapes)
+    except ValueError as e:
+        raise SystemExit("refusing to push to job %d: %s. Nothing was sent."
+                         % (job_id, e))
+    patch(host, "/api/jobs/%d/annotations?action=create" % job_id, token,
+          {"shapes": shapes, "tags": [], "tracks": []})
+    return len(shapes)
+
+
+def clear_auto_shapes(host, token, job_id, confirm_cb=None):
+    """Delete every shape whose source is 'auto'. Hand-drawn shapes are untouched."""
+    ann = get(host, "/api/jobs/%d/annotations" % job_id, token)
+    all_shapes = ann.get("shapes", [])
+    auto = [sh for sh in all_shapes if sh.get("source") == "auto"]
+    manual = len(all_shapes) - len(auto)
+    print("job %d holds %d shapes: %d source=auto, %d not auto"
+          % (job_id, len(all_shapes), len(auto), manual), file=sys.stderr)
+    if not auto:
+        return 0
+    if confirm_cb and not confirm_cb(len(auto), manual):
+        print("left alone", file=sys.stderr)
+        return 0
+    patch(host, "/api/jobs/%d/annotations?action=delete" % job_id, token,
+          {"shapes": auto, "tags": [], "tracks": []})
+    return len(auto)
+
+
+def verify_push(host, token, job_id):
+    """Read the job back from the server rather than trusting our own log."""
+    ann = get(host, "/api/jobs/%d/annotations" % job_id, token)
+    shapes = ann.get("shapes", [])
+    by_source, by_type = {}, {}
+    for s in shapes:
+        by_source[s.get("source")] = by_source.get(s.get("source"), 0) + 1
+        by_type[s.get("type")] = by_type.get(s.get("type"), 0) + 1
+    return {"total": len(shapes), "by_source": by_source, "by_type": by_type,
+            "frames": len({s["frame"] for s in shapes})}

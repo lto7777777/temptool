@@ -1,0 +1,181 @@
+{
+  "_note": "Task objective -> the model that is best at it. Switch with --task.",
+  "tasks": {
+    "seg": {
+      "label": "Semantic / panoptic segmentation",
+      "shape": "polygon",
+      "taxonomy": "cityscapes19",
+      "default_model": "facebook/mask2former-swin-large-cityscapes-panoptic",
+      "alternatives": [
+        "facebook/mask2former-swin-small-cityscapes-panoptic",
+        "nvidia/segformer-b5-finetuned-cityscapes-1024-1024",
+        "nvidia/segformer-b0-finetuned-cityscapes-1024-1024"
+      ],
+      "why": "Guideline's 19 classes ARE the Cityscapes eval set, palette matched byte for byte. Panoptic separates each car/person; segformer merges them.",
+      "status": "working",
+      "caveat": "Verified: identical output to the old autoseg.py on the same images and model (141 shapes, person 34). Pushed and server-verified on job 1020.",
+      "judges": [
+        "nvidia/segformer-b5-finetuned-cityscapes-1024-1024",
+        "facebook/mask2former-swin-large-cityscapes-panoptic"
+      ],
+      "judges_why": "Different architectures disagree usefully (70%); two Mask2Formers agree 83% and add nothing. segformer-b0 is too weak to be a judge.",
+      "track": "seg"
+    },
+    "bbox": {
+      "label": "Object detection bounding boxes",
+      "shape": "rectangle",
+      "taxonomy": "bdd100k_det",
+      "default_model": "dronefreak/bdd100k-yolo11m",
+      "alternatives": [
+        "dronefreak/bdd100k-yolo11s",
+        "dronefreak/bdd100k-yolov8m",
+        "dronefreak/bdd100k-yolo26m"
+      ],
+      "why": "Trained on BDD100K itself, which is where these images come from. Zero domain gap, unlike every Cityscapes checkpoint.",
+      "status": "working",
+      "caveat": "ADAPTER VERIFIED with trusted ultralytics COCO weights: 40 boxes over 3 images, iou() unit-tested against 5 hand-computed cases, --min-agreement 0.5 drops exactly the 4 zero-agreement boxes, negative control yields 0, and a render shows disagreement landing on genuinely bad boxes (a bus spanning a median, an edge-clipped pedestrian). BUT the DEFAULT model dronefreak/bdd100k-yolo11m is still gated behind --trust-weights: its weights are a .pt pickle from an individual's account. COCO models work without that but are not BDD-trained, so quality on these images will differ.",
+      "track": "bbox",
+      "judges": [
+        "yolo11s.pt"
+      ],
+      "judges_why": "IoU box fusion. A judge holding a same-class box overlapping by >= --iou-match counts as agreement. One judge gives a binary 0/1 score; two give 0/0.5/1."
+    },
+    "pose": {
+      "label": "Human body joints",
+      "shape": "points",
+      "taxonomy": "coco17",
+      "default_model": "yolo11x-pose.pt",
+      "alternatives": [
+        "yolo11m-pose.pt",
+        "yolo11n-pose.pt",
+        "usyd-community/vitpose-base-simple"
+      ],
+      "why": "ultralytics is already installed; COCO 17 keypoints needs no new dependency.",
+      "status": "working",
+      "caveat": "COCO 17 body joints, only those the model saw: a joint below --kp-conf 0.5 is left out of the points list and a figure with fewer than --min-joints 3 seen is dropped (5 until B18, which found 7 real partial people among the figures 5 dropped on 140 COCO photos), the same rule skeleton uses (B15, measured: 84 of 323 points on the fixtures were joints the picture does not show, all removed, at a cost of 2 hidden hips at 0.41 and 0.48). A point's place in the list therefore no longer names its joint; use skeleton when it must. Verified one figure per person and none on a negative control. Ensemble verified: judge_skeleton unit-tested on 6 hand-computed cases including two-judge averaging; --kp-tol default 0.25 set FROM MEASUREMENT not guesswork (two models placed joints 0.038-0.058 apart on real people, 0.396 apart on a hand they both mistook for a person; n=3 but a 7x separation). Real detections then score 0.77-0.85 and the bogus one 0.00. Never pushed to a real job; if the job's labels are skeleton type rather than points the output path differs.",
+      "track": null,
+      "judges": [
+        "yolo11s-pose.pt"
+      ],
+      "judges_why": "Keypoint variance. Each judge's nearest skeleton is matched and the mean joint displacement measured against the person's own bounding-box diagonal, so the score is size-independent."
+    },
+    "face": {
+      "label": "Facial landmarks",
+      "shape": "points",
+      "taxonomy": "mediapipe478",
+      "default_model": "mediapipe face_landmarker",
+      "alternatives": [
+        "litert-community/RTMPose-Face-WFLW-LiteRT (98pt, needs LiteRT runtime)"
+      ],
+      "why": "mediapipe installs cleanly on Python 3.13 and needs no exotic runtime.",
+      "status": "working",
+      "caveat": "Verified: 478 landmarks, correctly placed on eyes/brows/nose/mouth/jaw, 0 detections on a cats-and-dogs negative control. BUT the handbook asks for 98 points, not 478. Reducing them needs the programme's own point spec. Never pushed to a real job.",
+      "track": null
+    },
+    "lane": {
+      "label": "Lane marking polylines",
+      "shape": "polyline",
+      "taxonomy": "bdd100k_lane",
+      "default_model": "litert-community/TwinLiteNet-LiteRT (twinlite.tflite)",
+      "alternatives": [
+        "nielsr/twinlitenetplus-nano",
+        "Ambarella/YOLOP",
+        "litert-community/Ultra-Fast-Lane-Detection-LiteRT"
+      ],
+      "why": "Same TwinLiteNet already used for drivable area: its second head is lane lines, which were being computed and thrown away. BDD100K-trained, 3.1 MB, .tflite so no code executes on load.",
+      "status": "working",
+      "caveat": "CLASS IS NOT PREDICTED. The model locates lane markings but cannot tell single white from double yellow from road curb, so --lane-label is required and every polyline gets that one class. A human reclassifies each in CVAT; the run says so out loud. RE-MEASURED 2026-11-13 after the old fixture turned out to be invalid: 8 polylines on a CLEAN dashcam frame, confirmed by a rendered overlay to follow the markings, and 0 on a cats-and-dogs negative control. The previously recorded figure of 5 was measured on a side-by-side DEMO FIGURE whose right half already had lane overlays painted on it; that half yields 0 polylines because painted pixels are not road, so the old 5 was a blend of one working half and one dead half at 3.57:1 aspect. Same dashcam-view requirement as drivable.",
+      "track": "bbox"
+    },
+    "hand": {
+      "label": "Hand keypoints",
+      "shape": "points",
+      "taxonomy": "mediapipe21",
+      "default_model": "mediapipe hand_landmarker",
+      "alternatives": [],
+      "why": "21 keypoints per hand, the standard mediapipe layout.",
+      "status": "working",
+      "caveat": "Verified: 21 landmarks per hand, correctly placed on fingertips, knuckles and wrist, 0 on the negative control. Never pushed to a real job. Runs two passes (B16): MediaPipe's default 0.5, kept as is, found 2 of the 5 visible fixture hands; a --hand-conf 0.3 pass adds hands nothing overlaps (IoU < 0.5), scored 0.4 for review, giving 4 of 5. On 140 COCO photos the added hands were 16 right of 18 after 2 duplicates were dropped by the overlap rule.",
+      "track": null
+    },
+    "drivable": {
+      "label": "Drivable area polygons",
+      "shape": "polygon",
+      "taxonomy": "bdd100k_area",
+      "default_model": "litert-community/TwinLiteNet-LiteRT (twinlite.tflite)",
+      "alternatives": [
+        "nielsr/twinlitenetplus-nano",
+        "Ambarella/YOLOP",
+        "akhaliq/YOLOP"
+      ],
+      "why": "TwinLiteNet is BDD100K-trained and 3.1 MB. Ships as .tflite, a flatbuffer, so loading it executes no code, unlike a .pt pickle. The safetensors TwinLiteNetPlus was rejected because it needs model code cloned from an unreviewed GitHub repo.",
+      "status": "working",
+      "caveat": "Three things to know. (1) INPUT MUST BE A DASHCAM VIEW. Re-measured 2026-11-13 on a CLEAN dashcam frame: 16.0% of pixels drivable, three regions, and a rendered overlay confirms area/direct on the carriageway ahead with the two adjacent lanes as area/alternative. The 16% figure survived re-measurement unchanged. On elevated CCTV it finds almost nothing (7.9% and falling) because BDD100K has no overhead views, and on a frame with overlays already painted on the road it finds NOTHING AT ALL - painted pixels are not road. Job 1020's frames ARE BDD dashcam, so it should suit them. (2) The network emits a BINARY drivable mask; direct vs alternative is a HEURISTIC, not a model output: the lowest drivable region in the centre columns is taken as the ego lane. Where the two areas physically touch they merge into one component and all of it is called direct, which each run reports. (3) BUG FIXED 2026-11-13, found only by rendering the mask and looking: the ego scan considered every component regardless of size, so a 132-pixel reflection on the bonnet beat the 44,348-pixel carriageway on position alone, was then discarded by --min-area, and the frame came back with ZERO area/direct while all three real regions were labelled alternative. The scan now ignores anything too small to be emitted. Before the fix 0 direct + 3 alternative; after, 1 direct + 2 alternative, with the correct component chosen.",
+      "track": "bbox"
+    },
+    "cuboid3d": {
+      "label": "3D cuboid (CVAT has TWO layouts under one shape type)",
+      "shape": "cuboid",
+      "cvat_layout_note": "VERIFIED FROM CVAT SOURCE. One shape type 'cuboid', two incompatible 16-float layouts picked by task dimension. 2D image task: (x0,y0,...,x7,y7), eight PROJECTED corners -- cvat/apps/engine/models.py:1588. 3D point-cloud task: (x,y,z, rx,ry,rz, sx,sy,sz, then seven zeros) -- dataset_manager/bindings.py:2540, read back the same way at :2328. An adapter must know which kind of job it is writing to.",
+      "taxonomy": "kitti_or_nuscenes",
+      "default_model": "models/mono3d_yolox_576_768.onnx",
+      "alternatives": [
+        "dla34_deform_576_768.onnx (91.65 MB, DLA34 deformable MonoFlex, same training set)",
+        "dla34_deform_384_1280.onnx (92.77 MB, same, wider aspect)",
+        "AutowareFoundation/lidar_centerpoint (ONNX, LiDAR input)",
+        "facebookresearch Cube R-CNN / Omni3D (needs detectron2, NOT installed here)"
+      ],
+      "why": "CORRECTION: the earlier '(none found)' was wrong. Monocular 3D detectors exist that take a SINGLE RGB image and output a full 3D box, and three are published as ONNX at github.com/Owen-Liuyuxuan/ros2_vision_inference releases. They are trained on BDD100K among others, the same corpus as the bbox and lane models, so the image domain already matches. Decisively, the decoding is INSIDE the onnx graph: documented interface is forward(normalized_images[1,3,H,W], P2[1,3,4]) -> scores[N], bboxes[N,12], cls_indexes[N], and the repo reads xyz=bboxes[:,4:7], whl=bboxes[:,7:10], theta=bboxes[:,11]. So there is NO voxelisation and NO box decoding to rewrite, which was the stated blocker for the Autoware LiDAR ONNX. onnxruntime 1.20.1 is already installed; detectron2 and mmcv are not.",
+      "status": "working-2d-cvat-verified",
+      "caveat": "WORKS FOR THE 2D IMAGE CUBOID ONLY. The 3D point-cloud layout is NOT built. Verified for 2D: geometry unit-tested on 7 hand-computed cases (intrinsics, corner order, near face wider than far, top-before-bottom per edge, yaw turning the box, z<=0 rejected, 16-float emission); on a clean dashcam frame four cuboids land on four real cars at 28/29/80/92 m with correct perspective, confirmed by looking at a rendered overlay; 0 shapes on a cats-and-dogs negative control. MEASURED ROBUSTNESS: the model needs P2 intrinsics that CVAT frames do not carry, so hfov is guessed. Sweeping it 60-110 deg swings mean metric depth 80.0 -> 32.3 m (2.5x) but moves the PROJECTED corners at most 8.1 px. That is why this emits corners, not metric positions; it is measured, not assumed. BUG FOUND BY LOOKING: a dashcam burns a timestamp into the bottom strip and the detector reads those blocky glyphs as cars, inventing four at 55-70 m yet drawn at the image bottom. --ignore-bottom 0.08 removes exactly those four and keeps all four real cars. CORNER ORDER NOW CONFIRMED BY CVAT ITSELF, 2026-11-13. Pushed to the LOCAL CVAT 2.74.1 (task 17, job 16): the server accepted 4 cuboid-type shapes on a 2D task and the editor draws each as a correct box -- front face, offset back face, parallel connectors, no crossed edges. A swapped dorsal pair renders as an unmistakable bowtie, and there is none. Worth knowing WHY that check mattered: CVAT's own XML dumper (dataset_manager/formats/cvat.py) names flat indices 8-11 'tl2/bl2' (LEFT of face 2) and 12-15 'tr2/br2' (RIGHT), while cuboid.ts assigns the same point indices dr=[4,5] then dl=[6,7], i.e. RIGHT then LEFT. The two CVAT sources genuinely contradict each other on the back face. The renderer wins: the dumper's names are labels that do not track the canvas. Reading more source would never have settled this. THE 3D POINT-CLOUD LAYOUT IS NOW BUILT TOO, as cvatkit.cuboid_3d, and its convention was settled by experiment rather than by reading (2026-11-13, local CVAT task 18 / job 17). A synthetic cloud was generated holding two box-shaped point clusters at poses chosen in advance, so the right answer was known before CVAT was asked; real LiDAR would have been WORSE for this because it carries no ground truth. Results: CVAT built a genuine 3D task from the .pcd (dimension '3d'), accepted the shapes, and reads scale as the FULL extent per axis (its own size fields showed 4.5 / 1.8 / 1.5, matching the cluster), position as the box CENTRE (Side and Front projections put the points vertically centred; a base-referenced position would sit 0.75 m out), and rotation[2] as an in-plane yaw (two boxes differing only in that value render at visibly different orientations). The SIGN of rotation[2] is POSITIVE, right-handed about z, settled 2026-11-13 by a second run (task 19 / job 18): pushing the NEGATED yaw alone against the same +45 degree cluster put the box across it at a right angle instead of around it - Top showed a narrow band with empty space either side, Side went sparse, Front overflowed - where the +45 box had filled all three projections edge to edge. One box and one cluster in that task, so there was nothing to misidentify, which is what went wrong on the first attempt. WHAT IS STILL MISSING is not the layout but the LINK: converting a mono3d detection into point-cloud coordinates needs a camera-to-LiDAR extrinsic, which no data here provides, so adapter_cuboid still emits only the 2D layout and nothing writes 3D boxes automatically yet. REVIEW SCORES (B21, 2026-11-16): every cuboid gets seg's detector check through the same --corroborate-* flags; covered by a same-class yolo11s box -> 1.0, not covered -> 0.4. On 27 cuboids over 7 dashcam frames, each looked at, the 15 confirmed were all real and the 12 flagged held all three clear errors (a hedge called car, a snowy kerb, a bus called car).",
+      "track": null
+    },
+    "tracking": {
+      "label": "Object tracking: one identity across frames",
+      "shape": "rectangle",
+      "kind": "tracks",
+      "taxonomy": "bdd100k_det",
+      "default_model": "yolo11n.pt",
+      "alternatives": [
+        "yolo11s.pt",
+        "dronefreak/bdd100k-yolo11m"
+      ],
+      "why": "ByteTrack through ultralytics, which is already a dependency. The motion model is what carries an identity through a missed detection, and rewriting a Kalman filter in this tool would be strictly worse than the one already installed.",
+      "status": "working-cvat-verified",
+      "caveat": "Emits CVAT TRACKS, not shapes: a different array of the same payload. PUSHED TO A LOCAL CVAT 2.74.1 AND VERIFIED BY EXPORT, 2026-11-14 (task 21, job 20, 20 frames): server stored 10 tracks / 144 tracked shapes / 0 loose shapes, and a \"CVAT for video 1.1\" export materialised 155 boxes = the same 144 as keyframe=1 plus 11 CVAT INTERPOLATED. One track shows 16 boxes from 6 keyframes, which is gap bridging working. Six tracks that ended early each carry an outside=1 box as their last frame with nothing after it; the four present on the final frame correctly got no marker. The XML DERIVES a keyframe attribute (1 stored, 0 interpolated) although the API model has no such field. SEEN RENDERED TOO, 2026-11-14: at frame 19 the editor draws exactly 4 boxes and the sidebar lists 5 RECTANGLE TRACK rows, the fifth being the pedestrian whose outside=1 marker sits on that frame -- listed as present, drawn as gone. The five survivors match the export track for track by label (car, car, pedestrian, car, car). NOTE FOR READING THE UI: the Objects count is tracks PRESENT, not boxes DRAWN, so a terminated track still appears in the list. STILL NOT DONE: no real video has been through it, only a synthetic pan sequence where identity is constant by construction (no occlusion, no independent motion, nothing entering or leaving); and split_reappearances has unit tests using the measured Day 5 numbers but no end-to-end fixture fires it.",
+      "cvat_layout_note": "A track is {label_id, frame, group, source, attributes, shapes[], elements[]} and a tracked shape is {id, type, frame, occluded, outside, z_order, rotation, points, attributes}. There is NO keyframe field in the API despite the interface using the word everywhere.",
+      "track": "bbox"
+    },
+    "skeleton": {
+      "label": "Human pose as a CVAT skeleton: joints joined by limbs",
+      "shape": "skeleton",
+      "taxonomy": "coco17",
+      "default_model": "yolo11x-pose.pt",
+      "alternatives": [
+        "yolo11s-pose.pt",
+        "yolo11n-pose.pt"
+      ],
+      "why": "Same detector as pose. The difference is the PAYLOAD, not the model: pose sends 17 joints as one points shape, so CVAT draws a cloud of dots with no limbs and an annotator cannot grab a single wrist. A skeleton gives each joint its own sub-shape bound to its own sublabel, and the label carries the edge list CVAT draws the limbs from. DEFAULT IS THE x MODEL, NOT nano, and that was measured rather than assumed: on business-person.png the two agree on the right wrist to within 9 px and disagree on the LEFT wrist by over 600 px. nano put it mid-chest at confidence 0.875; x put it low-left where the hand is actually tucked under the folded arm, at 0.984. A joint-level task cannot afford a detector that is confidently wrong about a joint.",
+      "status": "working-cvat-verified",
+      "caveat": "A skeleton LABEL is not a flat label: it carries one sublabel per joint plus an SVG template, and CVAT rewrites data-label-name in that SVG into data-label-id once the sublabels exist. A skeleton SHAPE carries ZERO points of its own and at least one element; CVAT rejects both halves otherwise. A joint the model could not see is marked outside rather than dropped, because the elements are positional and dropping one renumbers every joint after it. PUSHED AND SEEN RENDERED 2026-11-14 (task 22, job 21): CVAT draws the figure with limbs, the sidebar row reads SKELETON SHAPE, and each joint carries its own sublabel name. THE REVIEWER CAUGHT A WRONG LEFT WRIST IN THAT RENDER, which turned out to be the nano checkpoint and not the payload: CVAT had drawn the joint exactly where the model put it. Default moved to yolo11x-pose.pt. NOT DONE: the 17 joints are COCO17, not the handbook 98-point face layout; occluded-vs-outside is a single threshold with no per-joint judgement.",
+      "cvat_layout_note": "shape = {type: skeleton, points: [], elements: [{type: points, label_id: <sublabel>, frame, points: [x, y], outside}]}. Element frame must equal the parent frame. Edge list and node positions live on the LABEL, not the shape.",
+      "track": null
+    },
+    "segmask": {
+      "label": "Semantic segmentation as CVAT masks, not polygons",
+      "shape": "mask",
+      "taxonomy": "cityscapes19",
+      "default_model": "facebook/mask2former-swin-large-cityscapes-panoptic",
+      "alternatives": [
+        "facebook/mask2former-swin-small-cityscapes-panoptic",
+        "nvidia/segformer-b5-finetuned-cityscapes-1024-1024",
+        "nvidia/segformer-b0-finetuned-cityscapes-1024-1024"
+      ],
+      "why": "Same model and the same boolean regions as seg; only the emission differs. MEASURED on the three seg fixtures as pixel IoU between each true region and its rasterised polygons: terrain 0.863, pole 0.899, sidewalk 0.903 at the bad end, and traffic_light 1.000, traffic_sign 1.000, car 0.996 at the good end. The predictor is NOT object size, which is what I assumed before measuring -- traffic signs are among the smallest regions here and polygons reproduce them perfectly. It is the FILL FRACTION, area over bounding-box area: terrain 0.04, sidewalk 0.03 and pole 0.06 sprawl thinly across their boxes and lose most, while compact regions lose nothing. A mask has no outline to simplify so it costs the same whatever the shape. NOT AN UPGRADE: polygons stay editable by hand in CVAT and a mask does not, so this is a trade.",
+      "status": "working-cvat-verified",
+      "caveat": "CVAT mask points are [run lengths over the TIGHT CROP] + [left, top, right, bottom], bounds INCLUSIVE, runs row-major, and the sequence always starts with a run of zeros so a mask whose first pixel is set carries a leading zero-length run. The runs must sum to exactly the box area; CVAT does NOT reject a mismatch, it draws the mask shifted.",
+      "cvat_layout_note": "Verified against CVAT MaskConverter.dm_mask_to_cvat_rle inside the running container: 6 of 6 hand-built patterns encode byte for byte identically, checkerboard and leading-zero cases included. PUSHED AND VERIFIED END TO END 2026-11-14 (task 23, job 22, 3 frames, 86 masks, 15 classes): the server stored all 86 as type mask, and decoding every stored shape inside the container with CVAT MaskConverter.cvat_rle_to_dm_rle gave pixel arrays IDENTICAL to cvatkit.rle_decode on all 86, 1,119,212 annotated pixels. That tests CVAT INTERPRETATION of the bytes, not storage echoing them back.",
+      "track": "seg"
+    }
+  }
+}

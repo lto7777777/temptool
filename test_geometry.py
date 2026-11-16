@@ -1,0 +1,3361 @@
+#!/usr/bin/env python3
+"""Offline tests for the geometry and the CVAT shape layouts.
+
+    python -m unittest test_geometry -v
+
+No network, no credentials, no models: everything here is arithmetic and dict
+building, so it runs in under a second and cannot be blocked by a server being
+down.
+
+Why this file exists. All of this was checked once, by hand, at a shell prompt,
+and the results went into a notebook. A number in a notebook is a historical
+observation, not a test: it cannot fail when someone changes the code. The
+expected values below were hand-computed and are written out as literals on
+purpose, because a test that recomputes the expectation the way the code does
+would agree with a broken implementation.
+"""
+import math
+import unittest
+
+import numpy as np
+
+import annotate as an
+import cvatkit as ck
+import pcd3d as p3
+
+
+def _cyl(centre, axis, radius, length, n, seed=0, noise=0.0):
+    """Points on the lateral surface of a finite cylinder.
+
+    Written out here rather than imported from pcd3d, so that a bug in the
+    code under test cannot also generate the expectation and agree with
+    itself.
+    """
+    rng = np.random.default_rng(seed)
+    axis = np.asarray(axis, dtype=float)
+    axis = axis / np.linalg.norm(axis)
+    tmp = (np.array([0.0, 0.0, 1.0]) if abs(axis[2]) < 0.9
+           else np.array([1.0, 0.0, 0.0]))
+    u = np.cross(axis, tmp)
+    u = u / np.linalg.norm(u)
+    v = np.cross(axis, u)
+    t = rng.uniform(-length / 2.0, length / 2.0, n)
+    phi = rng.uniform(0.0, 2.0 * math.pi, n)
+    r = radius + (rng.normal(0.0, noise, n) if noise else 0.0)
+    return (np.asarray(centre, dtype=float) + t[:, None] * axis
+            + (r * np.cos(phi))[:, None] * u
+            + (r * np.sin(phi))[:, None] * v)
+
+
+def _flat_scene(seed=0, with_pipe=True):
+    """A dominant floor plane, optionally with one pipe lying on it."""
+    rng = np.random.default_rng(seed)
+    n = 3000
+    floor = np.column_stack([rng.uniform(0.0, 0.20, n),
+                             rng.uniform(0.0, 0.20, n),
+                             rng.normal(0.0, 0.0003, n)])
+    if not with_pipe:
+        # A raised rectangular slab: three flat faces, no curvature anywhere,
+        # so nothing here is a cylinder of any radius.
+        m = 900
+        a, b = rng.uniform(0.0, 1.0, m), rng.uniform(0.0, 1.0, m)
+        face = rng.integers(0, 3, m)
+        slab = np.zeros((m, 3))
+        for k in range(m):
+            if face[k] == 0:
+                slab[k] = (a[k] * 0.10, b[k] * 0.06, 0.040)
+            elif face[k] == 1:
+                slab[k] = (a[k] * 0.10, 0.0, b[k] * 0.040)
+            else:
+                slab[k] = (a[k] * 0.10, 0.06, b[k] * 0.040)
+        return np.vstack([floor, slab + np.array([0.05, 0.07, 0.0])])
+    pipe = _cyl((0.10, 0.10, 0.015), (1.0, 0.0, 0.0), 0.015, 0.12, 1200,
+                seed=seed + 1)
+    return np.vstack([floor, pipe])
+
+# A 1280x720 frame at the default 81 degree field of view.
+#   f = (1280/2) / tan(81/2 deg) = 640 / tan(40.5 deg) = 749.344
+F = 749.344
+P = an.intrinsics(1280, 720, 81.0)
+
+
+class Intrinsics(unittest.TestCase):
+    def test_focal_length_matches_hand_computation(self):
+        self.assertAlmostEqual(float(P[0][0]), F, places=2)
+        self.assertAlmostEqual(float(P[1][1]), F, places=2)
+
+    def test_principal_point_is_the_image_centre(self):
+        self.assertEqual(float(P[0][2]), 640.0)
+        self.assertEqual(float(P[1][2]), 360.0)
+
+    def test_impossible_fields_of_view_are_refused(self):
+        # Each of these used to pass silently. 0 raised an opaque
+        # ZeroDivisionError; 180 gave f = 4e-14; negative and >180 gave a
+        # NEGATIVE focal length, mirroring the image with no sign of trouble.
+        for bad in (0.0, 180.0, -30.0, 200.0, 360.0):
+            with self.assertRaises(SystemExit, msg="hfov=%r was accepted" % bad):
+                an.intrinsics(1280, 720, bad)
+
+    def test_ordinary_fields_of_view_are_accepted(self):
+        for ok in (1.0, 60.0, 81.0, 120.0, 179.0):
+            an.intrinsics(1280, 720, ok)
+
+
+class CuboidGeometry(unittest.TestCase):
+    """A box 20 m ahead: bottom centre (0, 1.5, 20), w/h/l 1.8/1.5/4.5.
+
+    KITTI camera frame, x right, y DOWN, z forward, so with yaw 0 the box lies
+    BROADSIDE: its length runs along the camera's x axis.
+
+    Hand-computed, near face z = 19.1 and far face z = 20.9:
+        near u = 640 +/- 749.344 * 2.25 / 19.1 = 551.73 and 728.27
+        far  u = 640 +/- 749.344 * 2.25 / 20.9 = 559.33 and 720.67
+        top  v = 360            (y = 0 lies on the optical axis)
+        near bottom v = 360 + 749.344 * 1.5 / 19.1 = 418.85
+        far  bottom v = 360 + 749.344 * 1.5 / 20.9 = 413.78
+    """
+
+    XYZ = (0.0, 1.5, 20.0)
+    WHL = (1.8, 1.5, 4.5)
+
+    EXPECTED = [
+        (551.73, 360.00),   # 0 front-left  top
+        (551.73, 418.85),   # 1 front-left  bottom
+        (728.27, 360.00),   # 2 front-right top
+        (728.27, 418.85),   # 3 front-right bottom
+        (720.67, 360.00),   # 4 dorsal-right top
+        (720.67, 413.78),   # 5 dorsal-right bottom
+        (559.33, 360.00),   # 6 dorsal-left  top
+        (559.33, 413.78),   # 7 dorsal-left  bottom
+    ]
+
+    def test_corners_match_hand_computation(self):
+        got = an.cuboid_corners(self.XYZ, self.WHL, 0.0, P)
+        self.assertIsNotNone(got)
+        self.assertEqual(len(got), 8)
+        for i, (eu, ev) in enumerate(self.EXPECTED):
+            self.assertAlmostEqual(got[i][0], eu, places=1, msg="corner %d x" % i)
+            self.assertAlmostEqual(got[i][1], ev, places=1, msg="corner %d y" % i)
+
+    def test_index_zero_of_each_edge_is_the_top(self):
+        # cvat-canvas cuboid.ts builds fl=[0,1] fr=[2,3] dr=[4,5] dl=[6,7] and
+        # treats index 0 of an edge as the top point. Image y grows downward.
+        got = an.cuboid_corners(self.XYZ, self.WHL, 0.0, P)
+        for edge_top in (0, 2, 4, 6):
+            self.assertLess(got[edge_top][1], got[edge_top + 1][1],
+                            "edge starting at %d is not top-first" % edge_top)
+
+    def test_near_face_is_wider_on_screen_than_the_far_face(self):
+        got = an.cuboid_corners(self.XYZ, self.WHL, 0.0, P)
+        near = got[2][0] - got[0][0]
+        far = got[4][0] - got[6][0]
+        self.assertGreater(near, far)
+        self.assertGreater(far, 0)
+
+    def test_four_vertical_edges_each_with_a_top_and_a_bottom(self):
+        edges = an.vertical_edges(self.XYZ, self.WHL, 0.0)
+        self.assertEqual(len(edges), 4)
+        for top, bot in edges:
+            self.assertLess(top[1], bot[1])            # y grows downward
+            self.assertAlmostEqual(top[0], bot[0])     # a vertical edge
+            self.assertAlmostEqual(top[2], bot[2])
+
+    def test_a_quarter_turn_puts_the_length_along_the_depth_axis(self):
+        edges = an.vertical_edges(self.XYZ, self.WHL, math.pi / 2.0)
+        zs = [e[0][2] for e in edges]
+        self.assertAlmostEqual(max(zs) - min(zs), 4.5, places=5)
+
+    def test_anything_at_or_behind_the_image_plane_is_rejected(self):
+        for z in (-5.0, 0.0):
+            self.assertIsNone(
+                an.cuboid_corners((0.0, 1.5, z), self.WHL, 0.0, P),
+                "a box at z=%s should not project" % z)
+
+    def test_the_model_centre_becomes_the_bottom_centre(self):
+        # The mono3d model reports the box's GEOMETRIC centre. Centred 0.75 m
+        # below the optical axis and 1.5 m tall, its bottom is at 1.5 m: the
+        # hand-computed box above.
+        got = an.model_box_to_bottom((0.0, 0.75, 20.0), self.WHL)
+        self.assertEqual([round(float(v), 6) for v in got], [0.0, 1.5, 20.0])
+
+    def test_a_box_centred_on_the_axis_straddles_the_horizon(self):
+        # Centred on the optical axis, the box must sit half above and half
+        # below the principal row (v = 360). Read as a bottom centre, which is
+        # what the first version did, it sat wholly above that row: every
+        # cuboid floated half a car's height over its car.
+        bottom = an.model_box_to_bottom((0.0, 0.0, 20.0), self.WHL)
+        got = an.cuboid_corners(bottom, self.WHL, 0.0, P)
+        top_v, bot_v = got[0][1], got[1][1]          # the front-left edge
+        self.assertLess(top_v, 360.0)
+        self.assertGreater(bot_v, 360.0)
+        self.assertAlmostEqual(360.0 - top_v, bot_v - 360.0, places=3)
+
+
+class ShapeLayouts(unittest.TestCase):
+    def test_2d_cuboid_is_sixteen_floats_in_order(self):
+        pts = [(float(i), float(i + 1)) for i in range(8)]
+        s = ck.cuboid(7, 0, pts)
+        self.assertEqual(s["type"], "cuboid")
+        self.assertEqual(s["source"], "auto")
+        self.assertEqual(len(s["points"]), 16)
+        self.assertEqual(s["points"][0], 0.0)
+        self.assertEqual(s["points"][15], 8.0)
+
+    def test_2d_cuboid_refuses_the_wrong_number_of_corners(self):
+        for n in (0, 7, 9):
+            with self.assertRaises(ValueError):
+                ck.cuboid(7, 0, [(0.0, 0.0)] * n)
+
+    def test_3d_cuboid_layout(self):
+        # bindings.py:2540 writes (position, rotation, scale, seven zeros)
+        # and :2328 reads it back the same way.
+        s = ck.cuboid_3d(5, 0, [15.0, 0.0, 0.75], [0.0, 0.0, 0.7854],
+                         [4.5, 1.8, 1.5])
+        p = s["points"]
+        self.assertEqual(s["type"], "cuboid")
+        self.assertEqual(len(p), 16)
+        self.assertEqual(p[0:3], [15.0, 0.0, 0.75])
+        self.assertEqual(p[3:6], [0.0, 0.0, 0.7854])
+        self.assertEqual(p[6:9], [4.5, 1.8, 1.5])
+        self.assertEqual(p[9:], [0.0] * 7)
+
+    def test_3d_cuboid_refuses_triples_that_are_not_triples(self):
+        for bad in ([1.0, 2.0], [1.0, 2.0, 3.0, 4.0], []):
+            with self.assertRaises(ValueError):
+                ck.cuboid_3d(5, 0, bad, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0])
+            with self.assertRaises(ValueError):
+                ck.cuboid_3d(5, 0, [0.0, 0.0, 0.0], bad, [1.0, 1.0, 1.0])
+            with self.assertRaises(ValueError):
+                ck.cuboid_3d(5, 0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], bad)
+
+    def test_the_two_cuboid_layouts_are_not_interchangeable(self):
+        # Same shape type, same length, different meaning. Stated here so that
+        # anyone tempted to reuse one for the other trips over it.
+        flat_2d = ck.cuboid(1, 0, [(0.0, 0.0)] * 8)["points"]
+        flat_3d = ck.cuboid_3d(1, 0, [0.0] * 3, [0.0] * 3, [1.0] * 3)["points"]
+        self.assertEqual(len(flat_2d), len(flat_3d))
+        self.assertEqual(flat_3d[9:], [0.0] * 7)         # 3D reserves a tail
+        self.assertEqual(flat_3d[6:9], [1.0, 1.0, 1.0])  # 3D holds a scale here
+        self.assertEqual(flat_2d[6:9], [0.0, 0.0, 0.0])  # 2D holds corners
+
+
+class BoxOverlap(unittest.TestCase):
+    def test_iou_hand_computed_cases(self):
+        self.assertAlmostEqual(an.iou([0, 0, 10, 10], [0, 0, 10, 10]), 1.0)
+        self.assertAlmostEqual(an.iou([0, 0, 1, 1], [5, 5, 6, 6]), 0.0)
+        # half overlap: intersection 50, union 150
+        self.assertAlmostEqual(an.iou([0, 0, 10, 10], [5, 0, 15, 10]), 50.0 / 150.0)
+        # contained: intersection 25, union 100
+        self.assertAlmostEqual(an.iou([0, 0, 10, 10], [0, 0, 5, 5]), 25.0 / 100.0)
+
+    def test_iou_degenerate_boxes_do_not_raise(self):
+        self.assertEqual(an.iou([0, 0, 0, 0], [0, 0, 10, 10]), 0.0)
+        self.assertEqual(an.iou([10, 10, 0, 0], [0, 0, 10, 10]), 0.0)
+
+
+class Ensembles(unittest.TestCase):
+    def test_no_judges_means_full_agreement(self):
+        # The ensembles RANK rather than delete, so with nobody to disagree the
+        # score must be 1.0 and never 0.0, or --min-agreement would silently
+        # drop everything the moment judges were left out.
+        self.assertEqual(an.judge_box("car", [0, 0, 1, 1], [], 0.5), 1.0)
+        self.assertEqual(an.judge_skeleton([(0, 0), (1, 1)], [], 0.25), 1.0)
+
+    def test_judge_box_counts_the_fraction_agreeing(self):
+        box = [0, 0, 10, 10]
+        agree = [("car", [0, 0, 10, 10])]
+        disagree = [("car", [90, 90, 100, 100])]
+        self.assertEqual(an.judge_box("car", box, [agree], 0.5), 1.0)
+        self.assertEqual(an.judge_box("car", box, [disagree], 0.5), 0.0)
+        self.assertEqual(an.judge_box("car", box, [agree, disagree], 0.5), 0.5)
+
+    def test_judge_box_requires_the_same_class(self):
+        box = [0, 0, 10, 10]
+        other = [("truck", [0, 0, 10, 10])]
+        self.assertEqual(an.judge_box("car", box, [other], 0.5), 0.0)
+
+    def test_judge_skeleton_scores_identical_joints_as_one(self):
+        pts = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)]
+        self.assertAlmostEqual(an.judge_skeleton(pts, [[pts]], 0.25), 1.0)
+
+    def test_judge_skeleton_scores_a_distant_skeleton_as_zero(self):
+        pts = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)]
+        far = [(1000.0, 1000.0), (1010.0, 1000.0), (1010.0, 1010.0)]
+        self.assertEqual(an.judge_skeleton(pts, [[far]], 0.25), 0.0)
+
+    def test_judge_skeleton_is_size_independent(self):
+        # The same shape at two scales, each with a judge displaced by the same
+        # FRACTION of its size, must score the same.
+        small = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)]
+        small_j = [(1.0, 0.0), (11.0, 0.0), (11.0, 10.0)]
+        big = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)]
+        big_j = [(10.0, 0.0), (110.0, 0.0), (110.0, 100.0)]
+        self.assertAlmostEqual(an.judge_skeleton(small, [[small_j]], 0.25),
+                               an.judge_skeleton(big, [[big_j]], 0.25),
+                               places=5)
+
+
+class Taxonomy(unittest.TestCase):
+    def test_every_mono3d_class_maps_to_a_real_bdd_label(self):
+        for src, dst in an.MONO3D_TO_BDD.items():
+            self.assertIn(src, an.MONO3D_NAMES, "%r is not a model class" % src)
+            self.assertIn(dst, an.BDD_DET, "%r is not a BDD label" % dst)
+
+    def test_unmapped_mono3d_classes_are_the_nuscenes_only_ones(self):
+        unmapped = set(an.MONO3D_NAMES) - set(an.MONO3D_TO_BDD)
+        self.assertEqual(unmapped, {"trailer", "construction_vehicle",
+                                    "traffic_cone", "barrier"})
+
+    def test_coco_to_bdd_targets_exist(self):
+        for dst in an.COCO_TO_BDD.values():
+            self.assertIn(dst, an.BDD_DET)
+
+    def test_to_bdd_name_renames_only_what_it_should(self):
+        self.assertEqual(an.to_bdd_name("person"), "pedestrian")
+        self.assertEqual(an.to_bdd_name("car"), "car")
+
+
+class Registry(unittest.TestCase):
+    REQUIRED = ("label", "shape", "taxonomy", "default_model", "alternatives",
+                "why", "status", "caveat", "track")
+
+    def test_every_task_is_complete(self):
+        reg = an.load_registry()
+        self.assertTrue(reg)
+        for name, spec in reg.items():
+            for key in self.REQUIRED:
+                self.assertIn(key, spec, "task %r is missing %r" % (name, key))
+
+    def test_every_task_has_an_adapter(self):
+        for name in an.load_registry():
+            self.assertIn(name, an.ADAPTERS, "task %r has no adapter" % name)
+
+    def test_every_adapter_has_a_task(self):
+        reg = an.load_registry()
+        for name in an.ADAPTERS:
+            self.assertIn(name, reg, "adapter %r is not in the registry" % name)
+
+    def test_declared_shapes_are_ones_cvat_accepts(self):
+        valid = {"rectangle", "polygon", "polyline", "points", "ellipse",
+                 "cuboid", "mask", "skeleton"}
+        for name, spec in an.load_registry().items():
+            self.assertIn(spec["shape"], valid,
+                          "task %r declares shape %r" % (name, spec["shape"]))
+
+
+class CleanupHint(unittest.TestCase):
+    """Every check run leaves a task behind, and now it says so.
+
+    The deliberate non-feature here is as important as the feature: there is
+    no flag that deletes a task. Deleting one removes its data and its
+    annotations, and a tool that puts that a keystroke away is a decision its
+    owner should approve before it exists. The accumulation problem was that
+    nobody was told; that part is fixed.
+    """
+
+    def test_the_hint_names_the_task_that_was_created(self):
+        lines = ck.cleanup_hint("http://localhost:8080", 42)
+        self.assertTrue(any("42" in l for l in lines))
+
+    def test_the_hint_points_at_the_right_server(self):
+        lines = ck.cleanup_hint("http://localhost:8080/", 42)
+        joined = " ".join(lines)
+        self.assertIn("http://localhost:8080/tasks", joined)
+        self.assertNotIn("//tasks", joined)      # the trailing slash is handled
+
+    def test_the_hint_says_how_to_remove_it(self):
+        joined = " ".join(ck.cleanup_hint("http://localhost:8080", 1)).lower()
+        self.assertIn("delete", joined)
+
+    def test_cvatkit_has_no_way_to_delete_a_task(self):
+        # Structural, and the point of the whole tick. clear_auto_shapes
+        # removes SHAPES from a job, which is reversible by re-running the
+        # adapter. Removing a task is not. If someone adds an HTTP DELETE
+        # here later, this fails and makes them justify it.
+        import ast
+        import os
+        src = open(os.path.join(os.path.dirname(os.path.abspath(ck.__file__)),
+                                "cvatkit.py"), encoding="utf-8").read()
+        tree = ast.parse(src)
+        for fn in [n for n in tree.body if isinstance(n, ast.FunctionDef)]:
+            body = ast.get_source_segment(src, fn) or ""
+            self.assertNotIn('method="DELETE"', body,
+                             "%s issues an HTTP DELETE" % fn.name)
+            self.assertNotIn("requests.delete", body,
+                             "%s issues an HTTP DELETE" % fn.name)
+
+
+class Dependencies(unittest.TestCase):
+    """requirements.txt must cover everything the code actually imports.
+
+    Written after an AST scan found ELEVEN third-party imports where the
+    backlog note had listed six: PIL, huggingface_hub, torch and transformers
+    had all been forgotten. Recalling a dependency list does not work, so this
+    derives it from the source every run.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import ast
+        import os
+        import sys
+        cls.here = os.path.dirname(os.path.abspath(an.__file__))
+        with open(os.path.join(cls.here, "requirements.txt"),
+                  encoding="utf-8") as fh:
+            cls.req = fh.read()
+        local = {"annotate", "cvatkit", "localcheck", "localcheck3d",
+                 "pcd3d", "test_geometry", "demo", "guide"}
+        cls.third_party = set()
+        for name in ("annotate.py", "cvatkit.py", "localcheck.py",
+                     "localcheck3d.py", "pcd3d.py", "test_geometry.py", "guide.py"):
+            path = os.path.join(cls.here, name)
+            with open(path, encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), name)
+            # walk, not tree.body: several imports sit inside functions, which
+            # is exactly where a forgotten dependency hides.
+            for n in ast.walk(tree):
+                mods = []
+                if isinstance(n, ast.Import):
+                    mods = [al.name.split(".")[0] for al in n.names]
+                elif isinstance(n, ast.ImportFrom) and n.level == 0 and n.module:
+                    mods = [n.module.split(".")[0]]
+                for m in mods:
+                    if m not in sys.stdlib_module_names and m not in local:
+                        cls.third_party.add(m)
+
+    def test_the_scan_finds_the_dependencies_we_know_about(self):
+        # A canary: if this set shrinks, the scan broke rather than the code
+        # getting simpler, and every other test here would pass vacuously.
+        for known in ("numpy", "cv2", "torch", "mediapipe", "onnxruntime",
+                      "ultralytics", "requests", "PIL", "ai_edge_litert"):
+            self.assertIn(known, self.third_party,
+                          "the import scan stopped finding %s" % known)
+
+    def test_every_third_party_import_is_recorded(self):
+        for mod in sorted(self.third_party):
+            self.assertIn(mod, self.req,
+                          "%s is imported but not in requirements.txt" % mod)
+
+    def test_every_requirement_names_its_import(self):
+        # The package name and the import name differ often enough that the
+        # file is useless without the mapping: pillow/PIL, opencv-python/cv2,
+        # ai-edge-litert/ai_edge_litert.
+        for line in self.req.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            self.assertIn("# import ", line,
+                          "requirement %r does not say what it is imported as"
+                          % line)
+
+    def test_requirements_are_floors_not_exact_pins(self):
+        for line in self.req.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            pkg = line.split("#")[0].strip()
+            self.assertNotIn("==", pkg,
+                             "%r is pinned exactly; floors install more "
+                             "reliably on other machines" % pkg)
+            self.assertIn(">=", pkg, "%r has no version floor" % pkg)
+
+
+class DryRun(unittest.TestCase):
+    """A dry run must not be able to write. That is the whole contract.
+
+    write_plan() is the one place that decides what counts as a server-side
+    change, so the rule is tested here rather than inferred from reading
+    main().
+    """
+
+    def args(self, **kw):
+        import types
+        base = dict(job=None, images=None, push=False, clear=False,
+                    stats=False, dry_run=False, model=None, classes=None,
+                    ensemble=None)
+        base.update(kw)
+        return types.SimpleNamespace(**base)
+
+    def test_an_offline_run_plans_no_writes(self):
+        self.assertEqual(an.write_plan(self.args(images="x", stats=True)), [])
+
+    def test_push_against_a_job_is_a_write(self):
+        plan = an.write_plan(self.args(job=7, push=True), 12)
+        self.assertEqual(len(plan), 1)
+        self.assertIn("job 7", plan[0])
+        self.assertIn("12", plan[0])
+
+    def test_clear_against_a_job_is_a_write(self):
+        plan = an.write_plan(self.args(job=7, clear=True))
+        self.assertEqual(len(plan), 1)
+        self.assertIn("delete", plan[0])
+
+    def test_clear_and_push_are_two_separate_writes_in_order(self):
+        plan = an.write_plan(self.args(job=7, clear=True, push=True), 3)
+        self.assertEqual(len(plan), 2)
+        self.assertIn("delete", plan[0])     # the destructive one is named first
+        self.assertIn("add", plan[1])
+
+    def test_push_without_a_job_writes_nothing(self):
+        # --push needs --job; without one there is no server to write to.
+        self.assertEqual(an.write_plan(self.args(images="x", push=True)), [])
+
+    def test_dry_run_counts_as_an_action_so_the_cli_does_not_refuse_it(self):
+        self.assertEqual(an.run_problems(self.args(images="x", dry_run=True)), [])
+        self.assertEqual(an.run_problems(self.args(job=1, dry_run=True)), [])
+
+    def test_the_old_actions_still_count(self):
+        for flag in ("push", "clear", "stats"):
+            self.assertEqual(
+                an.run_problems(self.args(images="x", **{flag: True})), [])
+
+    def test_a_run_with_no_action_at_all_is_still_refused(self):
+        problems = an.run_problems(self.args(images="x"))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("--dry-run", problems[0])
+
+    def test_main_never_writes_under_dry_run(self):
+        # Read main() and check that both server-changing calls sit on a
+        # branch guarded by dry_run. Reading the source is the point: a test
+        # that called main() would need a live CVAT, and this rule must hold
+        # without one.
+        import ast
+        import os
+        src = open(os.path.join(os.path.dirname(os.path.abspath(an.__file__)),
+                                "annotate.py"), encoding="utf-8").read()
+        tree = ast.parse(src)
+        main = [n for n in tree.body
+                if isinstance(n, ast.FunctionDef) and n.name == "main"][0]
+        for call in ("push_shapes", "clear_auto_shapes"):
+            guarded = False
+            for node in ast.walk(main):
+                if not isinstance(node, ast.If):
+                    continue
+                test_src = ast.get_source_segment(src, node.test) or ""
+                if "dry_run" not in test_src:
+                    continue
+                # the call must appear in a branch of an if that mentions dry_run
+                whole = ast.get_source_segment(src, node) or ""
+                if call in whole:
+                    guarded = True
+            self.assertTrue(guarded,
+                            "%s is not guarded by a dry_run branch in main()"
+                            % call)
+
+
+class ExceptionHandling(unittest.TestCase):
+    """Two broad handlers, treated oppositely on purpose.
+
+    http_detail runs while another failure is already being reported, so it
+    must never raise and stays broad. job_dimension returns None on failure
+    and the caller downgrades that to a warning, so catching everything there
+    would hide a bug in this code behind "could not read the dimension".
+    """
+
+    def test_http_detail_never_raises_whatever_it_is_given(self):
+        class NoRead:
+            code, reason = 500, "x"
+
+        class ReadBlowsUp:
+            code, reason = 500, "x"
+
+            def read(self):
+                raise RuntimeError("something unexpected")
+
+        class ReadReturnsNonsense:
+            code, reason = 500, "x"
+
+            def read(self):
+                return 12345          # not bytes
+
+        class NoAttributesAtAll:
+            pass
+
+        for obj in (NoRead(), ReadBlowsUp(), ReadReturnsNonsense(),
+                    NoAttributesAtAll(), None, "a string", 7):
+            try:
+                out = ck.http_detail(obj)
+            except Exception as e:                       # noqa: BLE001
+                self.fail("http_detail raised %s on %r" % (type(e).__name__, obj))
+            self.assertIsInstance(out, str)
+
+    def test_job_dimension_returns_none_for_the_failures_it_should_absorb(self):
+        import json
+        import urllib.error
+        real = ck.get
+        for err in (urllib.error.URLError("down"),
+                    urllib.error.HTTPError("u", 404, "nf", {}, None),
+                    OSError("socket"),
+                    TimeoutError("slow"),
+                    json.JSONDecodeError("bad", "{", 0),
+                    KeyError("task_id"),
+                    TypeError("shape changed")):
+            def boom(*a, **k):
+                raise err
+            ck.get = boom
+            try:
+                self.assertIsNone(
+                    ck.job_dimension("http://localhost:8080", "t", 1),
+                    "%s should have been absorbed" % type(err).__name__)
+            finally:
+                ck.get = real
+
+    def test_job_dimension_does_not_hide_a_bug_in_this_code(self):
+        # The whole reason for narrowing. A NameError here used to return
+        # None, the caller turned that into a warning, and the run carried on
+        # against a job whose dimension had never actually been checked.
+        real = ck.get
+        for err in (NameError("typo"), ImportError("missing"),
+                    ZeroDivisionError("oops")):
+            def boom(*a, **k):
+                raise err
+            ck.get = boom
+            try:
+                with self.assertRaises(type(err),
+                                       msg="%s was swallowed" % type(err).__name__):
+                    ck.job_dimension("http://localhost:8080", "t", 1)
+            finally:
+                ck.get = real
+
+
+class IgnoreBottom(unittest.TestCase):
+    """--ignore-bottom is honoured by two tasks and ignored by six.
+
+    It used to be ignored SILENTLY, which is the worst of the three options:
+    the caller believes the dashboard was excluded and it was not. The two
+    that honour it behave differently on purpose, because a mask can be cut
+    off at the line and a rigid cuboid can only be kept or dropped whole.
+    """
+
+    def test_no_warning_when_the_flag_is_not_used(self):
+        for task in ("seg", "bbox", "pose"):
+            self.assertIsNone(an.ignore_bottom_warning(task, 0.0))
+
+    def test_no_warning_for_a_task_that_honours_it(self):
+        for task in an.IGNORE_BOTTOM:
+            self.assertIsNone(an.ignore_bottom_warning(task, 0.12))
+
+    def test_warns_for_every_task_that_would_ignore_it(self):
+        for task in set(an.ADAPTERS) - set(an.IGNORE_BOTTOM):
+            msg = an.ignore_bottom_warning(task, 0.12)
+            self.assertIsNotNone(msg, "%s accepts the flag silently" % task)
+            self.assertIn(task, msg)
+
+    def test_the_warning_says_which_tasks_do_honour_it(self):
+        msg = an.ignore_bottom_warning("bbox", 0.12)
+        for task in an.IGNORE_BOTTOM:
+            self.assertIn(task, msg)
+
+    def test_the_map_matches_the_adapters_that_actually_use_it(self):
+        # Anti-drift: if someone teaches another adapter to honour the flag
+        # and forgets the map, the warning would lie. Read the source rather
+        # than trusting the map to have been kept up to date.
+        import ast
+        import os
+        src = open(os.path.join(os.path.dirname(os.path.abspath(an.__file__)),
+                                "annotate.py"), encoding="utf-8").read()
+        tree = ast.parse(src)
+        uses = set()
+        for fn in [n for n in tree.body
+                   if isinstance(n, ast.FunctionDef)
+                   and n.name.startswith("adapter_")]:
+            body = ast.get_source_segment(src, fn) or ""
+            if "ignore_bottom" in body:
+                uses.add(fn.name[len("adapter_"):])
+        # adapter_cuboid serves the task named cuboid3d.
+        declared = {"cuboid" if t == "cuboid3d" else t for t in an.IGNORE_BOTTOM}
+        self.assertEqual(
+            uses, declared,
+            "IGNORE_BOTTOM says %s but the adapters using the flag are %s"
+            % (sorted(declared), sorted(uses)))
+
+
+class CliContract(unittest.TestCase):
+    """Which flag combinations are refused, and how options resolve.
+
+    This was 14 lines inside a 145-line main() and so had never been tested
+    at all. The imperative rest of main() still is not, which is the point of
+    pulling only the decidable part out.
+    """
+
+    def args(self, **kw):
+        import types
+        base = dict(job=None, images=None, push=False, clear=False,
+                    stats=False, dry_run=False, model=None, classes=None,
+                    ensemble=None)
+        base.update(kw)
+        return types.SimpleNamespace(**base)
+
+    def test_a_run_with_no_source_and_no_action_reports_both(self):
+        self.assertEqual(len(an.run_problems(self.args())), 2)
+
+    def test_a_source_without_an_action_does_nothing(self):
+        problems = an.run_problems(self.args(images="x"))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("nothing would happen", problems[0])
+
+    def test_an_action_without_a_source_has_nowhere_to_read(self):
+        problems = an.run_problems(self.args(push=True))
+        self.assertEqual(len(problems), 1)
+        self.assertIn("--job or --images", problems[0])
+
+    def test_any_one_action_flag_is_enough(self):
+        for flag in ("push", "clear", "stats"):
+            self.assertEqual(an.run_problems(self.args(images="x", **{flag: True})), [])
+
+    def test_either_source_is_enough(self):
+        self.assertEqual(an.run_problems(self.args(job=1, stats=True)), [])
+        self.assertEqual(an.run_problems(self.args(images="x", stats=True)), [])
+
+    def test_a_ready_task_is_not_refused(self):
+        spec = {"status": "working", "why": "", "default_model": "m"}
+        self.assertIsNone(an.unbuilt_refusal(spec, "seg", None))
+
+    def test_an_unbuilt_task_is_refused_and_says_why(self):
+        spec = {"status": "unbuilt", "why": "no checkpoint found",
+                "alternatives": ["a", "b"], "default_model": None}
+        msg = an.unbuilt_refusal(spec, "cuboid3d", None)
+        self.assertIsNotNone(msg)
+        self.assertIn("cuboid3d", msg)
+        self.assertIn("no checkpoint found", msg)
+        self.assertIn("a, b", msg)
+
+    def test_an_explicit_model_overrides_the_refusal(self):
+        # The override is the whole point: it says the caller knows the
+        # registry has nothing and wants to try something regardless.
+        spec = {"status": "unbuilt", "why": "x", "default_model": None}
+        self.assertIsNone(an.unbuilt_refusal(spec, "t", "some/model.onnx"))
+
+    def test_blocked_is_refused_the_same_as_unbuilt(self):
+        spec = {"status": "blocked", "why": "x", "default_model": None}
+        self.assertIsNotNone(an.unbuilt_refusal(spec, "t", None))
+
+    def test_the_model_falls_back_to_the_registry(self):
+        a = an.resolve_options(self.args(), {"default_model": "from/registry"})
+        self.assertEqual(a.model, "from/registry")
+
+    def test_an_explicit_model_wins(self):
+        a = an.resolve_options(self.args(model="mine"), {"default_model": "theirs"})
+        self.assertEqual(a.model, "mine")
+
+    def test_classes_parse_to_a_set_with_whitespace_stripped(self):
+        a = an.resolve_options(self.args(classes=" car , bus "), {"default_model": None})
+        self.assertEqual(a.wanted, {"car", "bus"})
+
+    def test_no_classes_means_no_filter_rather_than_an_empty_one(self):
+        # An empty set would filter everything out; None means "keep all".
+        a = an.resolve_options(self.args(), {"default_model": None})
+        self.assertIsNone(a.wanted)
+
+    def test_the_ensemble_list_drops_empty_entries(self):
+        a = an.resolve_options(self.args(ensemble="x.pt, ,y.pt,"),
+                               {"default_model": None})
+        self.assertEqual(a.ensemble, ["x.pt", "y.pt"])
+
+    def test_no_ensemble_is_an_empty_list(self):
+        a = an.resolve_options(self.args(), {"default_model": None})
+        self.assertEqual(a.ensemble, [])
+
+
+class ReadmeMatchesReality(unittest.TestCase):
+    """Stop the README drifting away from the code again.
+
+    It had gone stale in a way nothing could catch: it called two working
+    tasks "not built", said five of eight were exercised when all eight were,
+    and repeated a claim about 3D that had already been disproved. Prose
+    cannot be trusted to stay true on its own, so the checkable parts of it
+    are checked here.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import os
+        here = os.path.dirname(os.path.abspath(an.__file__))
+        cls.here = here
+        with open(os.path.join(here, "README.md"), encoding="utf-8") as fh:
+            cls.text = fh.read()
+        cls.reg = an.load_registry()
+
+    def test_every_task_is_documented(self):
+        for name in self.reg:
+            self.assertIn("`%s`" % name, self.text,
+                          "task %r is in the registry but not in the README"
+                          % name)
+
+    def test_no_working_task_is_called_unbuilt(self):
+        # The exact drift that happened: lane and cuboid3d both worked while
+        # the README still listed them as not built.
+        #
+        # Matched per LINE, anchored at the start of the row, rather than as a
+        # substring of the whole file. The loose version read the coverage
+        # table's row "| `tracks[]` | `tracking` | - |" as the claim
+        # "| `tracking` | - |" and failed a README that was correct: a
+        # three-column row happens to contain a two-column one.
+        rows = [l.strip() for l in self.text.splitlines()]
+        for name, spec in self.reg.items():
+            if not spec["status"].startswith("working"):
+                continue
+            for claim in ("| `%s` | — |" % name, "| `%s` | - |" % name):
+                for row in rows:
+                    self.assertFalse(
+                        row.startswith(claim),
+                        "README shows working task %r with no model" % name)
+
+    def test_every_file_the_readme_lists_exists(self):
+        import os
+        import re
+        for fname in re.findall(r"`([a-z0-9_]+\.py)`", self.text):
+            self.assertTrue(os.path.isfile(os.path.join(self.here, fname)),
+                            "README names %s, which does not exist" % fname)
+
+    def test_the_quoted_regression_covers_every_task(self):
+        # The README quotes one canonical line of expected counts. If a task
+        # is added and that line is not updated, the line is now misleading.
+        import re
+        m = re.search(r"`(seg \d+ \|[^`]*)`", self.text)
+        self.assertIsNotNone(m, "README no longer quotes the regression line")
+        quoted = {p.strip().rsplit(" ", 1)[0].strip()
+                  for p in m.group(1).split("|")}
+        self.assertEqual(quoted, set(self.reg),
+                         "the regression line in the README and the registry "
+                         "name different tasks")
+
+    def test_both_cuboid_layouts_are_explained(self):
+        # The single most expensive thing to rediscover: one shape type, two
+        # incompatible 16-float layouts, and the server accepts either.
+        self.assertIn("cvatkit.cuboid_3d", self.text)
+        for fragment in ("x0,y0", "rx,ry,rz"):
+            self.assertIn(fragment, self.text,
+                          "README stopped showing the %s layout" % fragment)
+
+
+class DimensionGuard(unittest.TestCase):
+    """A 3D point-cloud job must refuse every adapter, not just the cuboid one.
+
+    The hazard is uniform: CVAT accepts 2D image coordinates on a 3D job
+    without complaint and reads them as metres. The guard originally covered
+    only the cuboid task, which left the identical hole open for the other
+    seven.
+    """
+
+    SHAPES = ("polygon", "rectangle", "polyline", "points", "cuboid")
+
+    def test_a_2d_job_accepts_everything(self):
+        for shape in self.SHAPES:
+            self.assertIsNone(ck.dimension_verdict("2d", "t", shape))
+
+    def test_a_3d_job_refuses_everything(self):
+        for shape in self.SHAPES:
+            self.assertIsNotNone(ck.dimension_verdict("3d", "t", shape),
+                                 "%s was allowed on a 3D job" % shape)
+
+    def test_a_3d_job_refuses_the_cuboid_task_too(self):
+        # The nearest miss: the right shape type, the wrong one of its two
+        # 16-float layouts.
+        why = ck.dimension_verdict("3d", "cuboid3d", "cuboid")
+        self.assertIsNotNone(why)
+        self.assertIn("cuboid3d", why)
+
+    def test_the_reason_names_the_task_and_what_it_emits(self):
+        why = ck.dimension_verdict("3d", "seg", "polygon")
+        self.assertIn("seg", why)
+        self.assertIn("polygon", why)
+
+    def test_an_unknown_dimension_does_not_block(self):
+        # Unknown is handled by warning at the call site, not by refusing:
+        # failing shut here would make the tool unusable whenever the extra
+        # lookup fails for an unrelated reason.
+        for shape in self.SHAPES:
+            self.assertIsNone(ck.dimension_verdict(None, "t", shape))
+
+
+class ShapeValidation(unittest.TestCase):
+    """Catch a malformed payload here rather than as an HTTP 400.
+
+    CVAT answers a bad payload by naming a field, not by naming which of
+    several hundred shapes was wrong, so these checks run before the request.
+    """
+
+    def ok(self, stype, npoints):
+        return {"type": stype, "label_id": 1, "frame": 0,
+                "points": [0.0] * npoints}
+
+    def test_accepts_one_good_shape_of_every_type_the_adapters_emit(self):
+        for stype, n in (("rectangle", 4), ("polygon", 6), ("polyline", 4),
+                         ("points", 2), ("cuboid", 16), ("ellipse", 4)):
+            ck.validate_shapes([self.ok(stype, n)])
+
+    def test_rejects_a_missing_field(self):
+        for key in ("type", "label_id", "frame", "points"):
+            s = self.ok("rectangle", 4)
+            del s[key]
+            with self.assertRaises(ValueError) as c:
+                ck.validate_shapes([s])
+            self.assertIn(key, str(c.exception))
+
+    def test_rejects_a_shape_type_cvat_does_not_have(self):
+        with self.assertRaises(ValueError) as c:
+            ck.validate_shapes([self.ok("blob", 4)])
+        self.assertIn("blob", str(c.exception))
+
+    def test_rejects_the_wrong_exact_coordinate_count(self):
+        # A cuboid with 15 is the mistake that would follow from confusing the
+        # two 16-float layouts and dropping one of the reserved zeros.
+        for stype, bad in (("rectangle", 3), ("rectangle", 5), ("cuboid", 15),
+                           ("cuboid", 17), ("ellipse", 2)):
+            with self.assertRaises(ValueError,
+                                   msg="%s with %d was accepted" % (stype, bad)):
+                ck.validate_shapes([self.ok(stype, bad)])
+
+    def test_rejects_an_odd_number_of_coordinates(self):
+        for stype in ("polygon", "polyline", "points"):
+            with self.assertRaises(ValueError):
+                ck.validate_shapes([self.ok(stype, 7)])
+
+    def test_rejects_too_few_vertices(self):
+        with self.assertRaises(ValueError):
+            ck.validate_shapes([self.ok("polygon", 4)])    # two vertices
+        with self.assertRaises(ValueError):
+            ck.validate_shapes([self.ok("polyline", 2)])   # one vertex
+        with self.assertRaises(ValueError):
+            ck.validate_shapes([self.ok("points", 0)])     # none at all
+
+    def test_rejects_a_frame_that_is_not_a_frame_index(self):
+        for bad in (-1, 1.5, "0", None):
+            s = self.ok("rectangle", 4)
+            s["frame"] = bad
+            with self.assertRaises(ValueError):
+                ck.validate_shapes([s])
+
+    def test_the_message_names_which_shape_is_wrong(self):
+        shapes = [self.ok("rectangle", 4), self.ok("rectangle", 4),
+                  self.ok("rectangle", 3)]
+        with self.assertRaises(ValueError) as c:
+            ck.validate_shapes(shapes)
+        self.assertIn("shape 2", str(c.exception))
+
+    def test_push_refuses_before_sending_anything(self):
+        # The host is unroutable on purpose: reaching it would mean the
+        # validation did not run first.
+        with self.assertRaises(SystemExit) as c:
+            ck.push_shapes("http://127.0.0.1:9", "tok", 1,
+                           [self.ok("cuboid", 15)])
+        self.assertIn("Nothing was sent", str(c.exception))
+
+    def test_pushing_nothing_is_a_no_op(self):
+        self.assertEqual(ck.push_shapes("http://127.0.0.1:9", "tok", 1, []), 0)
+
+
+class TaskHelpers(unittest.TestCase):
+    """The pure half of task creation.
+
+    The POST itself belongs to the server and cannot be exercised offline, so
+    the extraction deliberately put everything decidable into build_labels and
+    left the request a single unchanged call.
+    """
+
+    def test_one_label_per_name_with_the_asked_for_type(self):
+        got = ck.build_labels(["car", "bus"], "cuboid")
+        self.assertEqual(len(got), 2)
+        for lab in got:
+            self.assertEqual(lab["type"], "cuboid")
+            self.assertEqual(lab["attributes"], [])
+
+    def test_labels_come_out_sorted(self):
+        # Sorted so the colour a name gets does not depend on the order the
+        # caller happened to collect its classes in.
+        got = ck.build_labels(["truck", "bus", "car"], "rectangle")
+        self.assertEqual([lab["name"] for lab in got], ["bus", "car", "truck"])
+
+    def test_colours_are_valid_hex_and_distinct(self):
+        got = ck.build_labels(["a", "b", "c", "d", "e"], "points")
+        colours = [lab["color"] for lab in got]
+        self.assertEqual(len(set(colours)), len(colours))
+        for c in colours:
+            self.assertRegex(c, r"^#[0-9a-f]{6}$")
+
+    def test_a_task_with_no_labels_is_refused(self):
+        with self.assertRaises(ValueError):
+            ck.create_task("http://localhost:8080", "tok", "n", [], "cuboid")
+
+    def test_http_detail_keeps_the_servers_explanation(self):
+        import io
+        import urllib.error
+        err = urllib.error.HTTPError(
+            "http://localhost:8080/api/tasks", 400, "Bad Request", {},
+            io.BytesIO(b'{"labels": ["this field is required"]}'))
+        detail = ck.http_detail(err)
+        self.assertIn("400", detail)
+        self.assertIn("this field is required", detail)
+
+    def test_http_detail_truncates_a_huge_body(self):
+        import io
+        import urllib.error
+        err = urllib.error.HTTPError("http://x", 500, "Server Error", {},
+                                     io.BytesIO(b"x" * 5000))
+        self.assertLess(len(ck.http_detail(err)), 700)
+
+    def test_http_detail_survives_an_unreadable_body(self):
+        class Broken:
+            code = 503
+            reason = "Service Unavailable"
+
+            def read(self):
+                raise OSError("socket gone")
+        self.assertIn("503", ck.http_detail(Broken()))
+
+
+class DataPolicy(unittest.TestCase):
+    def test_local_hosts_are_recognised(self):
+        for h in ("http://localhost:8080", "http://127.0.0.1:8080",
+                  "http://app.localhost:3000"):
+            self.assertTrue(ck.is_local_host(h), h)
+
+    def test_remote_hosts_are_not(self):
+        for h in ("https://cvat.edufun.ai", "https://app.cvat.ai",
+                  "https://localhost.example.com"):
+            self.assertFalse(ck.is_local_host(h), h)
+
+    def test_caching_remote_data_is_refused(self):
+        with self.assertRaises(SystemExit):
+            ck.enforce_data_policy("https://cvat.edufun.ai", "somedir", None,
+                                   False)
+
+    def test_caching_local_data_is_allowed(self):
+        ck.enforce_data_policy("http://localhost:8080", "somedir", None, False)
+
+    def test_the_opt_out_has_to_be_asked_for(self):
+        ck.enforce_data_policy("https://cvat.edufun.ai", "somedir", None, True)
+
+
+class Corroboration(unittest.TestCase):
+    """B1: a second model vouching for segmenter regions, and what it sets.
+
+    Measured on fixtures/segtest before any of this was written: the detector
+    vouched for 0 of 7 hallucinated persons and 7 of 12 real ones. These tests
+    pin the geometry and the decision so that result cannot drift silently.
+    """
+
+    def test_csv_list_parses_and_empties(self):
+        self.assertEqual(an.csv_list("person, rider"), ["person", "rider"])
+        self.assertEqual(an.csv_list(""), [])
+        self.assertEqual(an.csv_list(" , "), [])
+
+    # ---- geometry: containment of the SMALLER box, not IoU
+
+    def test_a_region_inside_a_detector_box_is_fully_covered(self):
+        # region pixels 10..19 inclusive is the continuous extent [10, 20)
+        self.assertAlmostEqual(
+            an.corroboration((10, 10, 19, 19), [[10, 10, 20, 20]]), 1.0)
+
+    def test_a_small_detector_box_inside_a_big_region_also_counts(self):
+        # The case IoU gets wrong: a tight person box inside a loose mask.
+        # Containment of the smaller box is 1.0; IoU here would be 0.04.
+        self.assertAlmostEqual(
+            an.corroboration((0, 0, 99, 99), [[40, 40, 60, 60]]), 1.0)
+
+    def test_half_overlap_is_half(self):
+        # region [0,10)x[0,10) = 100 px; box [5,15)x[0,10) overlaps 50 px of it
+        self.assertAlmostEqual(
+            an.corroboration((0, 0, 9, 9), [[5, 0, 15, 10]]), 0.5)
+
+    def test_disjoint_boxes_do_not_vouch(self):
+        self.assertEqual(an.corroboration((0, 0, 9, 9), [[50, 50, 60, 60]]), 0.0)
+
+    def test_a_degenerate_detector_box_is_ignored(self):
+        self.assertEqual(an.corroboration((0, 0, 9, 9), [[2, 2, 2, 8]]), 0.0)
+
+    def test_the_best_box_wins(self):
+        self.assertAlmostEqual(
+            an.corroboration((0, 0, 9, 9),
+                             [[5, 0, 15, 10], [0, 0, 10, 10]]), 1.0)
+
+    # ---- the decision
+
+    def _dets(self, cls, box):
+        return {cls: [box]}
+
+    def test_an_unchecked_class_is_left_alone(self):
+        self.assertEqual(
+            an.region_verdict("road", (0, 0, 9, 9), {}, {"person"}, set()),
+            ("unchecked", None))
+
+    def test_a_vouched_region_is_confirmed(self):
+        self.assertEqual(
+            an.region_verdict("person", (0, 0, 9, 19),
+                              self._dets("pedestrian", [0, 0, 10, 20]),
+                              {"person"}, set()),
+            ("confirmed", an.SCORE_CONFIRMED))
+
+    def test_an_unvouched_region_is_flagged_not_deleted_by_default(self):
+        # The measured reason: 5 of 12 real people were unvouched too.
+        self.assertEqual(
+            an.region_verdict("person", (0, 0, 9, 19), {}, {"person"}, set()),
+            ("review", an.SCORE_REVIEW))
+
+    def test_strict_drops_only_the_unvouched(self):
+        self.assertEqual(
+            an.region_verdict("person", (0, 0, 9, 19), {}, set(), {"person"}),
+            ("drop", None))
+        self.assertEqual(
+            an.region_verdict("person", (0, 0, 9, 19),
+                              self._dets("person", [0, 0, 10, 20]),
+                              set(), {"person"}),
+            ("confirmed", an.SCORE_CONFIRMED))
+
+    def test_a_box_of_the_wrong_class_does_not_vouch(self):
+        # A car box over a 'person' region is evidence of nothing.
+        self.assertEqual(
+            an.region_verdict("person", (0, 0, 9, 19),
+                              self._dets("car", [0, 0, 10, 20]),
+                              {"person"}, set()),
+            ("review", an.SCORE_REVIEW))
+
+    def test_an_empty_region_cannot_be_confirmed(self):
+        self.assertEqual(
+            an.region_verdict("person", None,
+                              self._dets("person", [0, 0, 10, 20]),
+                              {"person"}, set()),
+            ("review", an.SCORE_REVIEW))
+
+    def test_exactly_half_covered_counts_as_vouched(self):
+        self.assertEqual(
+            an.region_verdict("person", (0, 0, 9, 9),
+                              self._dets("person", [5, 0, 15, 10]),
+                              {"person"}, set())[0], "confirmed")
+
+    def test_the_review_score_sits_under_the_documented_filter(self):
+        # The README and the run's own output tell the annotator to filter
+        # Score < 0.5. If SCORE_REVIEW crept to 0.5 or above, that filter
+        # would silently return nothing.
+        self.assertLess(an.SCORE_REVIEW, 0.5)
+        self.assertGreaterEqual(an.SCORE_CONFIRMED, 0.5)
+
+    # ---- what CVAT will accept
+
+    def test_a_score_outside_cvats_range_is_refused(self):
+        base = {"type": "rectangle", "label_id": 1, "frame": 0,
+                "points": [0.0, 0.0, 1.0, 1.0]}
+        for bad in (1.2, -0.1, "0.5", True):
+            s = dict(base, score=bad)
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                ck.validate_shapes([s])
+        for ok in (0.0, 0.4, 1.0, 1):
+            ck.validate_shapes([dict(base, score=ok)])
+
+
+class MissedPersons(unittest.TestCase):
+    """B2: people the detector sees and the segmenter left out.
+
+    Measured on fixtures/segtest: two such people, both real when looked at.
+    The second segmenter outlines one (recovered) and not the other, who is
+    reported for drawing by hand instead of being invented as a box.
+    """
+
+    def test_a_detector_person_over_nothing_is_an_orphan(self):
+        union = np.zeros((100, 100), dtype=bool)
+        got = an.find_orphans(union, [([10, 10, 30, 60], 0.75)], 0.25)
+        self.assertEqual(got, [((10, 10, 30, 60), 0.75)])
+
+    def test_a_detector_person_over_a_segmenter_person_is_not(self):
+        union = np.zeros((100, 100), dtype=bool)
+        union[10:60, 10:30] = True
+        self.assertEqual(
+            an.find_orphans(union, [([10, 10, 30, 60], 0.75)], 0.25), [])
+
+    def test_a_weak_detection_cannot_add_a_person(self):
+        # Adding needs more evidence than vouching: 0.20 is below 0.25.
+        union = np.zeros((100, 100), dtype=bool)
+        self.assertEqual(
+            an.find_orphans(union, [([10, 10, 30, 60], 0.20)], 0.25), [])
+
+    def test_exactly_ten_percent_covered_is_not_an_orphan(self):
+        union = np.zeros((100, 100), dtype=bool)
+        union[0:10, 0:10] = True                 # 100 of the box's 1000 px
+        self.assertEqual(
+            an.find_orphans(union, [([0, 0, 10, 100], 0.9)], 0.25), [])
+
+    def test_a_box_off_the_edge_is_clipped_not_dropped(self):
+        union = np.zeros((50, 50), dtype=bool)
+        got = an.find_orphans(union, [([40, 40, 80, 90], 0.9)], 0.25)
+        self.assertEqual(got, [((40, 40, 50, 50), 0.9)])
+
+    def test_a_degenerate_box_is_ignored(self):
+        union = np.zeros((50, 50), dtype=bool)
+        self.assertEqual(
+            an.find_orphans(union, [([10, 10, 10, 40], 0.9)], 0.25), [])
+
+    # ---- real geometry or nothing
+
+    def test_recovery_uses_the_second_models_pixels(self):
+        # Box rows/cols 10..29 = 400 px. Judge rows 12..49 x cols 14..25: only
+        # rows 12..29 fall inside the box, so 18 x 12 = 216 px, share 0.54.
+        # (The first version of this test claimed 300 px inside the box and
+        # got 100, share 0.25, so the function rightly returned None.)
+        judge = np.zeros((100, 100), dtype=bool)
+        judge[12:50, 14:26] = True
+        m = an.recover_mask((10, 10, 30, 30), judge, 0.30)
+        self.assertIsNotNone(m)
+        self.assertEqual(int(m.sum()), 216)      # only the part inside the box
+        self.assertTrue(m[20, 20])
+        self.assertFalse(m[40, 20])              # in the judge, outside the box
+
+    def test_recovery_never_leaks_outside_the_box(self):
+        judge = np.ones((100, 100), dtype=bool)  # second model says person everywhere
+        m = an.recover_mask((10, 10, 20, 30), judge, 0.30)
+        self.assertEqual(int(m.sum()), 200)
+        self.assertFalse(m[5, 5])
+        self.assertFalse(m[50, 50])
+
+    def test_too_little_evidence_returns_nothing_never_a_box(self):
+        # The mid-road man: neither segmenter has him. A rectangle labelled
+        # person would be invented geometry, so the answer is None.
+        judge = np.zeros((100, 100), dtype=bool)
+        judge[10:12, 10:12] = True               # 4 px of a 400 px box
+        self.assertIsNone(an.recover_mask((10, 10, 30, 30), judge, 0.30))
+
+    def test_the_recovered_shape_is_not_the_rectangle(self):
+        judge = np.zeros((100, 100), dtype=bool)
+        judge[10:30, 14:26] = True               # a figure narrower than the box
+        m = an.recover_mask((10, 10, 30, 30), judge, 0.30)
+        self.assertLess(int(m.sum()), 20 * 20)
+
+
+class MaskRle(unittest.TestCase):
+    """CVAT's mask encoding, pinned to what CVAT itself produces.
+
+    The expected vectors below were CAPTURED FROM CVAT, by running the same
+    masks through MaskConverter.dm_mask_to_cvat_rle inside the running
+    container and copying the result. They are not what this code produced
+    and then approved of: an encoder checked only against its own decoder
+    proves the two agree, which is a different and much weaker claim.
+    """
+
+    # (height, width, predicate, exactly what CVAT returned)
+    CVAT_VECTORS = [
+        (5, 5, lambda i, j, h, w: (i + j) % 2 == 1,
+         [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+          1, 1, 1, 0, 0, 4, 4]),
+        (7, 4, lambda i, j, h, w: i < 3,
+         [0, 12, 0, 0, 3, 2]),
+        (6, 9, lambda i, j, h, w: (i * w + j) % 7 < 3,
+         [0, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 4, 3, 2, 0, 0, 8, 5]),
+        (3, 3, lambda i, j, h, w: True,
+         [0, 9, 0, 0, 2, 2]),
+        (8, 8, lambda i, j, h, w: (i - 3) ** 2 + (j - 4) ** 2 < 9,
+         [0, 25, 2, 1, 6, 5]),
+        (4, 11, lambda i, j, h, w: j % 3 == 0,
+         [0, 1, 2, 1, 2, 1, 2, 2, 2, 1, 2, 1, 2, 2, 2, 1, 2, 1, 2, 2, 2, 1,
+          2, 1, 2, 1, 0, 0, 9, 3]),
+    ]
+
+    @staticmethod
+    def _build(h, w, pred):
+        a = np.zeros((h, w), dtype=bool)
+        for i in range(h):
+            for j in range(w):
+                a[i, j] = bool(pred(i, j, h, w))
+        return a
+
+    def test_the_encoder_matches_cvats_own_output(self):
+        for h, w, pred, expected in self.CVAT_VECTORS:
+            got = [int(v) for v in
+                   ck.mask_shape(1, 0, self._build(h, w, pred))["points"]]
+            self.assertEqual(got, expected, "%dx%d" % (h, w))
+
+    def test_a_leading_zero_run_is_written_when_the_first_pixel_is_set(self):
+        # CVAT reads runs as alternating off/on starting at OFF, so a mask
+        # whose first pixel is set needs an empty first run. Dropping it
+        # inverts the whole mask, and nothing would reject that.
+        a = np.ones((2, 3), dtype=bool)
+        self.assertEqual([int(v) for v in ck.mask_shape(1, 0, a)["points"]],
+                         [0, 6, 0, 0, 2, 1])
+        # IT IS THE CROP'S FIRST PIXEL THAT DECIDES, not the image's. An
+        # earlier version of this test put set pixels away from the origin
+        # and expected a real leading run, forgetting that cropping moves
+        # the origin onto them. An L shape is the honest case: its top-left
+        # corner is genuinely empty after cropping.
+        b = np.zeros((4, 4), dtype=bool)
+        b[1, 2] = True
+        b[2, 1] = True
+        b[2, 2] = True
+        pts = [int(v) for v in ck.mask_shape(1, 0, b)["points"]]
+        self.assertEqual(pts[-4:], [1, 1, 2, 2])
+        self.assertEqual(pts[:-4], [1, 3])
+
+    def test_runs_always_sum_to_the_box_area(self):
+        for h, w, pred, _ in self.CVAT_VECTORS:
+            pts = ck.mask_shape(1, 0, self._build(h, w, pred))["points"]
+            l, t, r, b = (int(v) for v in pts[-4:])
+            self.assertEqual(sum(int(v) for v in pts[:-4]),
+                             (r - l + 1) * (b - t + 1), "%dx%d" % (h, w))
+
+    def test_encode_decode_round_trips_pixel_for_pixel(self):
+        rng = np.random.default_rng(11)
+        for trial in range(120):
+            h, w = int(rng.integers(3, 30)), int(rng.integers(3, 30))
+            a = rng.random((h, w)) < float(rng.uniform(0.08, 0.92))
+            if not a.any():
+                continue
+            pts = ck.mask_shape(1, 0, a)["points"]
+            tight, left, top = ck.rle_decode(pts)
+            full = np.zeros_like(a)
+            full[top:top + tight.shape[0], left:left + tight.shape[1]] = tight
+            self.assertTrue(np.array_equal(full, a), "trial %d" % trial)
+
+    def test_the_box_is_tight_and_inclusive(self):
+        a = np.zeros((10, 12), dtype=bool)
+        a[3:6, 4:9] = True          # rows 3..5, cols 4..8
+        pts = ck.mask_shape(1, 0, a)["points"]
+        self.assertEqual([int(v) for v in pts[-4:]], [4, 3, 8, 5])
+
+    def test_an_empty_mask_is_refused(self):
+        with self.assertRaises(ValueError):
+            ck.mask_shape(1, 0, np.zeros((5, 5), dtype=bool))
+
+    def test_bounds_that_disagree_with_the_runs_are_refused(self):
+        # The failure CVAT does NOT catch: it draws the mask, shifted.
+        a = np.zeros((6, 6), dtype=bool)
+        a[1:4, 2:5] = True
+        s = ck.mask_shape(1, 0, a)
+        s["points"][-1] = s["points"][-1] + 1      # stretch the box by a row
+        with self.assertRaises(ValueError) as caught:
+            ck.validate_shapes([s])
+        self.assertIn("wrong place", str(caught.exception))
+
+    def test_inside_out_bounds_are_refused(self):
+        with self.assertRaises(ValueError):
+            ck.rle_decode([0, 4, 9, 9, 2, 2])
+
+    def test_a_mask_too_short_to_hold_bounds_is_refused(self):
+        with self.assertRaises(ValueError):
+            ck.rle_decode([0, 1, 2])
+
+
+class HarnessArguments(unittest.TestCase):
+    """localcheck must define every argument an adapter reads.
+
+    It builds its own parser rather than reusing annotate's, so a flag added
+    for a new task is easy to add in one place and forget in the other. The
+    failure is invisible until runtime, and specifically until AFTER the
+    model has run, which on the pose fixtures is seven seconds of work
+    thrown away and, on a live run, a prompt the user has already answered.
+    Found exactly that way: --skeleton-label existed in annotate and not in
+    localcheck, and the crash came after the detector finished.
+    """
+
+    @staticmethod
+    def _adapter_arg_reads():
+        import ast
+        import os
+        here = os.path.dirname(os.path.abspath(an.__file__))
+        with open(os.path.join(here, "annotate.py"), encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), "annotate.py")
+        wanted = set()
+        for node in ast.walk(tree):
+            if not (isinstance(node, ast.FunctionDef)
+                    and node.name.startswith("adapter_")):
+                continue
+            for sub in ast.walk(node):
+                if (isinstance(sub, ast.Attribute)
+                        and isinstance(sub.value, ast.Name)
+                        and sub.value.id == "a"):
+                    wanted.add(sub.attr)
+        return wanted
+
+    @staticmethod
+    def _localcheck_defines():
+        import ast
+        import os
+        here = os.path.dirname(os.path.abspath(an.__file__))
+        with open(os.path.join(here, "localcheck.py"), encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), "localcheck.py")
+        have = set()
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call)
+                    and getattr(node.func, "attr", "") == "add_argument"):
+                for arg in node.args:
+                    if (isinstance(arg, ast.Constant)
+                            and str(arg.value).startswith("--")):
+                        have.add(str(arg.value)[2:].replace("-", "_"))
+            # attributes the harness sets on the namespace by hand
+            if isinstance(node, ast.Assign):
+                for t in node.targets:
+                    if (isinstance(t, ast.Attribute)
+                            and isinstance(t.value, ast.Name)
+                            and t.value.id == "a"):
+                        have.add(t.attr)
+            # A call to the CLI's own resolver sets whatever that resolver
+            # sets. Read from its source, so the two cannot drift apart: when
+            # localcheck switched to resolve_options, its hand-written
+            # `a.wanted = ...` went away and this test, which could not see
+            # the resolver, reported wanted as missing.
+            if (isinstance(node, ast.Call)
+                    and getattr(node.func, "attr", "") == "resolve_options"):
+                have |= HarnessArguments._resolver_sets()
+        return have
+
+    @staticmethod
+    def _resolver_sets():
+        import ast
+        import os
+        here = os.path.dirname(os.path.abspath(an.__file__))
+        with open(os.path.join(here, "annotate.py"), encoding="utf-8") as fh:
+            tree = ast.parse(fh.read(), "annotate.py")
+        fn = [n for n in tree.body if isinstance(n, ast.FunctionDef)
+              and n.name == "resolve_options"][0]
+        out = set()
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.Assign):
+                for t in sub.targets:
+                    if (isinstance(t, ast.Attribute)
+                            and isinstance(t.value, ast.Name)
+                            and t.value.id == "a"):
+                        out.add(t.attr)
+        return out
+
+    def test_the_resolver_scan_sees_what_resolve_options_sets(self):
+        # Canary for the scan above: an empty set would let a missing
+        # attribute through.
+        self.assertTrue({"model", "wanted", "ensemble"} <= self._resolver_sets())
+
+    def test_localcheck_defines_every_argument_an_adapter_reads(self):
+        wanted = self._adapter_arg_reads()
+        have = self._localcheck_defines()
+        # joint_ids is read with getattr and a default, so its absence is
+        # the documented offline case rather than a missing flag.
+        missing = sorted(wanted - have - {"joint_ids"})
+        self.assertEqual(missing, [],
+                         "localcheck has no --%s, so any task whose adapter "
+                         "reads it crashes after the model has already run"
+                         % ", --".join(missing))
+
+    def test_the_scan_sees_the_arguments_we_know_about(self):
+        # Without this, a broken scanner returning an empty set would make
+        # the test above pass vacuously.
+        wanted = self._adapter_arg_reads()
+        for known in ("conf", "model", "skeleton_label", "kp_conf",
+                      "min_joints", "tracker", "min_track_frames",
+                      "track_gate", "hfov", "lane_label"):
+            self.assertIn(known, wanted, known)
+
+
+class TrackPayload(unittest.TestCase):
+    """Tracks: the second array of CVAT's annotation payload.
+
+    A track is not a shape, and the places the two schemas differ are exactly
+    the places this went wrong on the first run.
+    """
+
+    @staticmethod
+    def _box(frame, x=10.0):
+        return ck.tracked_shape(frame, "rectangle", [x, 20.0, x + 30.0, 80.0])
+
+    def test_a_tracked_shape_carries_no_label_of_its_own(self):
+        # The label belongs to the track. CVAT's TrackedShapeSerializer has no
+        # label field, and the first version of validate_tracks demanded one,
+        # which rejected every valid track the adapter produced.
+        s = self._box(0)
+        self.assertNotIn("label_id", s)
+        for key in ("type", "frame", "points", "occluded", "outside",
+                    "z_order", "rotation", "attributes"):
+            self.assertIn(key, s)
+
+    def test_a_tracked_shape_has_no_keyframe_field(self):
+        # The CVAT interface says "keyframe" everywhere; the API has no such
+        # field and silently ignores one. Asserting its absence stops a
+        # future edit adding a key that does nothing.
+        self.assertNotIn("keyframe", self._box(0))
+
+    def test_rotation_outside_cvats_range_is_refused(self):
+        for bad in (-1.0, 360.1, 720.0):
+            with self.assertRaises(ValueError):
+                ck.tracked_shape(0, "rectangle", [0, 0, 1, 1], rotation=bad)
+        ck.tracked_shape(0, "rectangle", [0, 0, 1, 1], rotation=360.0)
+        ck.tracked_shape(0, "rectangle", [0, 0, 1, 1], rotation=0.0)
+
+    def test_a_track_starts_on_its_first_frame_and_is_sorted(self):
+        t = ck.track(7, [self._box(5), self._box(2), self._box(9)])
+        self.assertEqual(t["frame"], 2)
+        self.assertEqual([s["frame"] for s in t["shapes"]], [2, 5, 9])
+        self.assertEqual(t["label_id"], 7)
+        self.assertEqual(t["source"], "auto")
+        self.assertEqual(t["elements"], [])
+
+    def test_a_track_with_no_shapes_is_refused(self):
+        with self.assertRaises(ValueError):
+            ck.track(1, [])
+
+    # ---- the terminator, which is the rule that matters most
+
+    def test_close_track_marks_an_object_that_left_as_outside(self):
+        shapes = ck.close_track([self._box(0), self._box(1)], 10)
+        self.assertEqual(len(shapes), 3)
+        self.assertEqual(shapes[-1]["frame"], 2)
+        self.assertTrue(shapes[-1]["outside"])
+        # The marker copies the last real box; CVAT needs a position on it.
+        self.assertEqual(shapes[-1]["points"], shapes[-2]["points"])
+        self.assertFalse(shapes[-2]["outside"])
+
+    def test_close_track_leaves_an_object_still_present_at_the_end(self):
+        # A marker at frame 10 of a 10-frame task is out of bounds, and the
+        # object genuinely is visible on the last frame.
+        shapes = ck.close_track([self._box(8), self._box(9)], 10)
+        self.assertEqual(len(shapes), 2)
+        self.assertFalse(shapes[-1]["outside"])
+
+    def test_a_track_that_ends_early_without_a_marker_is_refused(self):
+        # This is the failure that produces a job full of boxes around empty
+        # road, and CVAT accepts it without complaint, so the check has to be
+        # here or nowhere.
+        t = ck.track(1, [self._box(0), self._box(1)])
+        with self.assertRaises(ValueError) as caught:
+            ck.validate_tracks([t], 10)
+        self.assertIn("outside", str(caught.exception))
+        # and with the marker it passes
+        ck.validate_tracks([ck.track(1, ck.close_track(
+            [self._box(0), self._box(1)], 10))], 10)
+
+    def test_a_well_formed_track_passes(self):
+        t = ck.track(1, ck.close_track([self._box(0), self._box(1)], 10))
+        self.assertEqual(ck.validate_tracks([t], 10), 1)
+
+    # ---- the rules CVAT will not warn about
+
+    def test_two_shapes_on_one_frame_are_refused(self):
+        t = ck.track(1, [self._box(3), self._box(3, x=99.0)])
+        with self.assertRaises(ValueError) as caught:
+            ck.validate_tracks([t], 10)
+        self.assertIn("same frame", str(caught.exception))
+
+    def test_a_track_mixing_shape_types_is_refused(self):
+        t = ck.track(1, [self._box(0)])
+        t["shapes"].append(ck.tracked_shape(1, "polygon",
+                                            [0, 0, 1, 0, 1, 1]))
+        with self.assertRaises(ValueError) as caught:
+            ck.validate_tracks([t], None)
+        self.assertIn("mixes shape types", str(caught.exception))
+
+    def test_shapes_out_of_frame_order_are_refused(self):
+        # track() sorts, so this can only arrive hand-built. It still has to
+        # be caught, because CVAT's interpolation reads the list in order.
+        t = ck.track(1, [self._box(0), self._box(4)])
+        t["shapes"].reverse()
+        t["frame"] = 4
+        with self.assertRaises(ValueError) as caught:
+            ck.validate_tracks([t], None)
+        self.assertIn("frame order", str(caught.exception))
+
+    def test_a_shape_past_the_end_of_the_task_is_refused(self):
+        t = ck.track(1, [self._box(0), self._box(12)])
+        with self.assertRaises(ValueError) as caught:
+            ck.validate_tracks([t], 10)
+        self.assertIn("only 10 frames", str(caught.exception))
+
+    def test_a_track_whose_start_disagrees_with_its_shapes_is_refused(self):
+        t = ck.track(1, ck.close_track([self._box(3), self._box(4)], 10))
+        t["frame"] = 0
+        with self.assertRaises(ValueError) as caught:
+            ck.validate_tracks([t], 10)
+        self.assertIn("starts on frame", str(caught.exception))
+
+    def test_an_empty_track_is_refused(self):
+        with self.assertRaises(ValueError):
+            ck.validate_tracks([{"label_id": 1, "frame": 0, "shapes": []}], 10)
+
+    # ---- the two validators must keep disagreeing about label_id
+
+    def test_a_standalone_shape_still_needs_its_own_label(self):
+        # The refactor that let tracked shapes omit label_id must not have
+        # made it optional for ordinary shapes too.
+        with self.assertRaises(ValueError) as caught:
+            ck.validate_shapes([{"type": "rectangle", "frame": 0,
+                                 "points": [0.0, 0.0, 1.0, 1.0]}])
+        self.assertIn("label_id", str(caught.exception))
+
+    def test_a_bad_point_count_inside_a_track_is_still_caught(self):
+        t = ck.track(1, [ck.tracked_shape(0, "rectangle", [1.0, 2.0, 3.0])])
+        with self.assertRaises(ValueError) as caught:
+            ck.validate_tracks([t], None)
+        self.assertIn("coordinates", str(caught.exception))
+
+    # ---- what actually goes on the wire
+
+    def test_push_tracks_puts_them_in_the_tracks_array(self):
+        # The failure this guards against is a track posted into the shapes
+        # array. CVAT accepts that and renders a pile of one-frame shapes
+        # with no identity, which looks like a tracking failure rather than a
+        # payload mistake. The request is captured, not sent.
+        sent = {}
+
+        def fake_patch(host, path, token, payload):
+            sent["path"], sent["payload"] = path, payload
+
+        saved = ck.patch
+        ck.patch = fake_patch
+        try:
+            t = ck.track(1, ck.close_track([self._box(0), self._box(1)], 10))
+            n = ck.push_tracks("http://localhost:8080", "tok", 42, [t], 10)
+        finally:
+            ck.patch = saved
+        self.assertEqual(n, 1)
+        self.assertEqual(sent["payload"]["shapes"], [])
+        self.assertEqual(sent["payload"]["tags"], [])
+        self.assertEqual(len(sent["payload"]["tracks"]), 1)
+        self.assertIn("/api/jobs/42/annotations", sent["path"])
+
+    def test_push_tracks_sends_nothing_at_all_when_validation_fails(self):
+        # "Nothing was sent" has to be true, not just claimed in the message.
+        calls = []
+        saved = ck.patch
+        ck.patch = lambda *args, **kw: calls.append(args)
+        try:
+            unterminated = ck.track(1, [self._box(0)])
+            with self.assertRaises(SystemExit):
+                ck.push_tracks("http://localhost:8080", "tok", 42,
+                               [unterminated], 10)
+        finally:
+            ck.patch = saved
+        self.assertEqual(calls, [])
+
+
+class TrackGapAudit(unittest.TestCase):
+    """Cutting a track where the object reappears somewhere impossible.
+
+    The numbers here are the real ones from the Day 5 MOT lab, where this
+    failure was found by hand after it had passed every check then written.
+    """
+
+    @staticmethod
+    def _at(frame, cx, h=732.0, w=120.0):
+        return ck.tracked_shape(frame, "rectangle",
+                                [cx - w / 2, 100.0, cx + w / 2, 100.0 + h])
+
+    def test_the_day5_teleport_is_cut(self):
+        # A person left view at x=1268 on frame 117 and something appeared at
+        # x=458 on frame 134. 810 px in 16 frames is not one person, and no
+        # per-frame audit could see it: there are no per-frame steps inside a
+        # gap to measure.
+        shapes = [self._at(115, 1268.0), self._at(116, 1268.0),
+                  self._at(117, 1268.0),
+                  self._at(134, 458.0), self._at(135, 458.0)]
+        runs = an.split_reappearances(shapes)
+        self.assertEqual(len(runs), 2)
+        self.assertEqual([s["frame"] for s in runs[0]], [115, 116, 117])
+        self.assertEqual([s["frame"] for s in runs[1]], [134, 135])
+
+    def test_a_short_hop_across_a_gap_is_bridged(self):
+        # The other half: a real occlusion, where the object comes back about
+        # where it went. Cutting this would throw away a correct identity.
+        shapes = [self._at(40, 500.0), self._at(41, 505.0),
+                  self._at(44, 520.0), self._at(45, 525.0)]
+        self.assertEqual(len(an.split_reappearances(shapes)), 1)
+
+    def test_the_gate_does_not_relax_as_the_gap_grows(self):
+        # THE MEASURED BUG. The first version grew the gate with the miss
+        # count, reached about 784 px and bridged the teleport above. The same
+        # jump must be refused whether the object was missing for 3 frames or
+        # 40, because a longer absence is weaker evidence, not stronger.
+        for gap in (3, 16, 40):
+            shapes = [self._at(10, 1268.0), self._at(10 + gap, 458.0)]
+            self.assertEqual(
+                len(an.split_reappearances(shapes)), 2,
+                "an 810 px reappearance was bridged after a %d frame gap"
+                % gap)
+
+    def test_consecutive_frames_are_never_cut(self):
+        # Documented limit: this audit only looks across gaps. A teleport
+        # between adjacent frames is the tracker's own association to answer
+        # for, and cutting here would fight it.
+        shapes = [self._at(5, 100.0), self._at(6, 1500.0)]
+        self.assertEqual(len(an.split_reappearances(shapes)), 1)
+
+    def test_a_single_shape_survives_unchanged(self):
+        shapes = [self._at(0, 100.0)]
+        self.assertEqual(an.split_reappearances(shapes), [shapes])
+
+    def test_frames_reach_the_tracker_in_order(self):
+        # Tracking's one precondition that no other task has. Mutation
+        # testing put this test here: deleting the sort inside the adapter
+        # broke nothing, because the sort was not reachable from a test.
+        jumbled = [{"index": 4, "name": "d"}, {"index": 0, "name": "a"},
+                   {"index": 2, "name": "c"}, {"index": 1, "name": "b"}]
+        got = an.ordered_frames(jumbled)
+        self.assertEqual([f["index"] for f in got], [0, 1, 2, 4])
+        # and the caller's list is left alone
+        self.assertEqual([f["index"] for f in jumbled], [4, 0, 2, 1])
+
+    def test_the_gate_scales_with_a_large_object(self):
+        # A 1200 px tall person crossing 400 px is a plausible walk; a 60 px
+        # distant one crossing the same distance is not. 0.55 * height is
+        # what makes the gate mean the same thing at both scales.
+        near = [self._at(0, 500.0, h=1200.0), self._at(4, 900.0, h=1200.0)]
+        far = [self._at(0, 500.0, h=60.0), self._at(4, 900.0, h=60.0)]
+        self.assertEqual(len(an.split_reappearances(near)), 1)
+        self.assertEqual(len(an.split_reappearances(far)), 2)
+
+
+class PointCloudFitting(unittest.TestCase):
+    """pcd3d: the floor removal, the proximity grouping and the cylinder fit.
+
+    The expectations here are hand-computed or come from geometry built in the
+    test itself, never from running the function and recording what it said.
+    """
+
+    # ---- the known radius, which is what makes the cylinder fit possible
+
+    def test_circle_meet_puts_the_centre_exactly_r_from_both_points(self):
+        # p=(0,0), q=(0.02,0), r=0.015. Half-chord 0.01, so the offset is
+        # sqrt(0.015^2 - 0.01^2) = sqrt(0.000125) = 0.01118034, and both
+        # answers are (0.01, +/-0.01118034).
+        p, q, r = np.array([0.0, 0.0]), np.array([0.02, 0.0]), 0.015
+        sols = p3._circle_meet(p, q, r)
+        self.assertEqual(len(sols), 2)
+        for c in sols:
+            self.assertAlmostEqual(float(np.hypot(*(c - p))), r, places=12)
+            self.assertAlmostEqual(float(np.hypot(*(c - q))), r, places=12)
+        self.assertAlmostEqual(abs(float(sols[0][1])), 0.01118034, places=7)
+
+    def test_circle_meet_refuses_points_further_apart_than_a_diameter(self):
+        # 31 mm apart cannot both sit on a circle of radius 15 mm.
+        self.assertEqual(p3._circle_meet(np.array([0.0, 0.0]),
+                                         np.array([0.031, 0.0]), 0.015), [])
+
+    def test_circle_meet_gives_a_single_answer_at_exact_tangency(self):
+        self.assertEqual(len(p3._circle_meet(np.array([0.0, 0.0]),
+                                             np.array([0.030, 0.0]),
+                                             0.015)), 1)
+
+    # ---- the spatial index
+
+    def test_within_agrees_with_brute_force_exactly(self):
+        rng = np.random.default_rng(3)
+        pts = rng.uniform(0.0, 0.05, (300, 3))
+        keys, cells = p3._voxel_index(pts, 0.01)
+        for i in (0, 7, 150, 299):
+            got = sorted(p3._within(pts, keys, cells, i, 0.01).tolist())
+            want = sorted(np.flatnonzero(
+                np.linalg.norm(pts - pts[i], axis=1) <= 0.01).tolist())
+            self.assertEqual(got, want, "point %d" % i)
+
+    # ---- eps has to be a distance, which it was not
+
+    def test_cluster_does_not_join_points_further_apart_than_eps(self):
+        # Two tight lines whose nearest points are 9 mm apart. Both fall in
+        # ADJACENT 6 mm cells, so the earlier cell-joining version merged
+        # them; a real distance test cannot. This is the regression test for
+        # the bug that merged two pipes with 17 mm of clearance.
+        a = np.zeros((40, 3))
+        a[:, 0] = np.linspace(0.0, 0.001, 40)
+        b = a + np.array([0.010, 0.0, 0.0])
+        cl = p3.cluster(np.vstack([a, b]), eps=0.006, min_points=10)
+        self.assertEqual([len(c) for c in cl], [40, 40])
+
+    def test_cluster_still_joins_points_closer_than_eps(self):
+        a = np.zeros((40, 3))
+        a[:, 0] = np.linspace(0.0, 0.001, 40)
+        b = a + np.array([0.004, 0.0, 0.0])
+        cl = p3.cluster(np.vstack([a, b]), eps=0.006, min_points=10)
+        self.assertEqual([len(c) for c in cl], [80])
+
+    def test_cluster_drops_groups_under_min_points(self):
+        a = np.zeros((40, 3))
+        a[:, 0] = np.linspace(0.0, 0.001, 40)
+        b = a[:5] + np.array([0.050, 0.0, 0.0])
+        cl = p3.cluster(np.vstack([a, b]), eps=0.006, min_points=10)
+        self.assertEqual([len(c) for c in cl], [40])
+
+    # ---- normals
+
+    def test_normals_on_a_cylinder_point_along_the_radius(self):
+        pts = _cyl((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), 0.015, 0.10, 1200, seed=5)
+        normals, _ = p3.estimate_normals(pts, 0.006)
+        ok = (normals ** 2).sum(axis=1) > 0.0
+        radial = pts[ok].copy()
+        radial[:, 2] = 0.0
+        radial = radial / np.linalg.norm(radial, axis=1)[:, None]
+        # Absolute value: PCA fixes a direction, not an orientation.
+        align = np.abs((radial * normals[ok]).sum(axis=1))
+        self.assertGreater(float(np.median(align)), 0.99)
+
+    def test_normals_are_left_at_zero_rather_than_invented(self):
+        pts = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [2.0, 2.0, 2.0]])
+        normals, weak = p3.estimate_normals(pts, 0.006)
+        self.assertEqual(weak, 3)
+        self.assertEqual(float(np.abs(normals).sum()), 0.0)
+
+    # ---- one cylinder
+
+    def test_fit_cylinder_recovers_a_known_axis_and_centre(self):
+        axis = np.array([1.0, 1.0, 0.0]) / math.sqrt(2.0)
+        centre = np.array([0.10, 0.05, 0.20])
+        pts = _cyl(centre, axis, 0.015, 0.12, 900, seed=11)
+        normals, _ = p3.estimate_normals(pts, 0.006)
+        mask, got, point = p3.fit_cylinder(pts, normals, 0.015, 0.0015, 200)
+        self.assertGreater(int(mask.sum()), 700)
+        self.assertLess(math.degrees(math.acos(
+            min(1.0, abs(float(got @ axis))))), 2.0)
+        # The fitted axis LINE must pass within a millimetre of the true
+        # centre; where along that line the stored point sits does not matter.
+        d = centre - point
+        self.assertLess(float(np.linalg.norm(d - (d @ got) * got)), 0.001)
+
+    def test_flat_points_grazing_the_surface_are_refused_on_their_normals(self):
+        # A thin sheet standing in the plane y=0 with z near the radius: every
+        # one of those points is exactly 15 mm from the x axis, so the
+        # DISTANCE test cannot tell them from pipe. Their normals point along
+        # y while the radial direction there points along z, 90 degrees apart,
+        # and that is the only thing that excludes them.
+        #
+        # Normals are supplied by hand rather than estimated, so this tests
+        # the filter and not the normal estimator. Mutation testing put this
+        # test here: dropping `& radial_ok` survived the whole suite.
+        rng = np.random.default_rng(81)
+        pipe = _cyl((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 0.015, 0.12, 800, seed=80)
+        pipe_n = pipe.copy()
+        pipe_n[:, 0] = 0.0
+        pipe_n = pipe_n / np.linalg.norm(pipe_n, axis=1)[:, None]
+
+        m = 300
+        sheet = np.column_stack([rng.uniform(-0.06, 0.06, m),
+                                 np.zeros(m),
+                                 rng.uniform(0.0138, 0.0162, m)])
+        sheet_n = np.tile(np.array([0.0, 1.0, 0.0]), (m, 1))
+
+        pts = np.vstack([pipe, sheet])
+        normals = np.vstack([pipe_n, sheet_n])
+        mask, axis, _ = p3.fit_cylinder(pts, normals, 0.015, 0.0015, 200)
+        self.assertIsNotNone(axis)
+        on_pipe = mask[:len(pipe)].mean()
+        on_sheet = mask[len(pipe):].mean()
+        self.assertGreater(float(on_pipe), 0.90)
+        self.assertLess(float(on_sheet), 0.05,
+                        "flat sheet points were counted as pipe: the normal "
+                        "consistency test is not doing its job")
+
+    def test_cylinder_box_extents_come_from_the_known_radius(self):
+        axis = np.array([0.0, 1.0, 0.0])
+        pts = _cyl((0.0, 0.0, 0.0), axis, 0.015, 0.10, 500, seed=31)
+        box = p3.cylinder_box(pts, axis, np.zeros(3), 0.015)
+        self.assertAlmostEqual(float(box["extents"][1]), 0.030, places=12)
+        self.assertAlmostEqual(float(box["extents"][2]), 0.030, places=12)
+        self.assertAlmostEqual(float(box["extents"][0]), 0.10, places=2)
+        self.assertEqual(box["method"], "cylinder")
+
+    # ---- the whole reason this code path exists
+
+    def test_two_touching_cylinders_become_two_objects(self):
+        # Centres exactly one diameter apart, so the two surfaces are in
+        # contact and the closest points of the two have ZERO clearance. No
+        # proximity setting can separate that, which is checked below before
+        # the cylinder fit is asked to do it.
+        axis = (1.0, 0.0, 0.0)
+        a = _cyl((0.0, 0.000, 0.0), axis, 0.015, 0.12, 900, seed=21)
+        b = _cyl((0.0, 0.030, 0.0), axis, 0.015, 0.12, 900, seed=22)
+        cloud = np.vstack([a, b])
+
+        blobs = p3.cluster(cloud, eps=0.006, min_points=100)
+        self.assertEqual(len(blobs), 1,
+                         "proximity must see a single blob, or this test is "
+                         "not exercising the case it claims to")
+
+        boxes, _ = p3.segment_cylinders(cloud, 0.015, min_points=200)
+        self.assertEqual(len(boxes), 2)
+        ys = sorted(float(bx["centre"][1]) for bx in boxes)
+        self.assertAlmostEqual(ys[0], 0.000, places=2)
+        self.assertAlmostEqual(ys[1], 0.030, places=2)
+
+    def test_nothing_on_a_cylinder_free_scene_looks_like_a_whole_pipe(self):
+        # The negative control, and it did NOT pass in its first form. A
+        # rectangular slab has no curvature, so the hope was zero fits. What
+        # actually happens at min_points=100 is two fits of about 140 points
+        # each, both wrapping only 120 degrees of their own axis: the fit
+        # latches onto a strip of flat face, which lies close to the surface
+        # of SOME cylinder the way any short enough chord does.
+        #
+        # So the honest property is not "finds nothing", it is "finds nothing
+        # that looks like a whole pipe". The arc is what carries that, and
+        # this is the test that earned it its place.
+        cloud = _flat_scene(seed=41, with_pipe=False)
+        boxes, info = p3.fit_boxes(cloud, min_points=100, radius=0.015)
+        self.assertEqual(info["mode"], "cylinder")
+        for b in boxes:
+            self.assertLess(b["arc_deg"], 200.0,
+                            "a flat slab produced a fit wrapping %.0f deg, "
+                            "which the arc signal was meant to catch"
+                            % b["arc_deg"])
+
+    def test_the_arc_gate_clears_a_cylinder_free_scene_completely(self):
+        boxes, info = p3.fit_boxes(_flat_scene(seed=41, with_pipe=False),
+                                   min_points=100, radius=0.015,
+                                   min_arc_deg=200.0)
+        self.assertEqual(boxes, [])
+        self.assertGreaterEqual(info["thin_arc_rejected"], 1)
+
+    def test_the_arc_gate_keeps_a_real_pipe(self):
+        # The other half of the control: a gate that clears the slab must not
+        # also throw away the genuine article.
+        boxes, _ = p3.fit_boxes(_flat_scene(seed=61), min_points=100,
+                                radius=0.015, min_arc_deg=200.0)
+        self.assertEqual(len(boxes), 1)
+        self.assertGreater(boxes[0]["arc_deg"], 200.0)
+
+    # ---- an infinite model made finite again
+
+    def test_longest_run_keeps_the_longer_side_of_a_gap(self):
+        along = np.array([0.0, 0.001, 0.002, 0.050, 0.051])
+        self.assertEqual(p3._longest_run(along, 0.010).tolist(),
+                         [True, True, True, False, False])
+
+    def test_longest_run_does_not_simply_take_the_first_run(self):
+        # The case above has its longest run FIRST, so it passes even if the
+        # code just takes run zero. Mutation testing found that: replacing
+        # argmax with 0 survived the suite. Here the longer run is second.
+        along = np.array([0.0, 0.001, 0.040, 0.041, 0.042])
+        self.assertEqual(p3._longest_run(along, 0.010).tolist(),
+                         [False, False, True, True, True])
+
+    def test_longest_run_keeps_everything_when_there_is_no_gap(self):
+        self.assertTrue(p3._longest_run(
+            np.array([0.0, 0.001, 0.002, 0.003]), 0.010).all())
+
+    # ---- the signal that catches a wrong radius
+
+    def test_arc_covered_reads_a_full_ring_as_360(self):
+        ang = np.linspace(0.0, 2.0 * math.pi, 400, endpoint=False)
+        rad = np.column_stack([np.cos(ang), np.sin(ang), np.zeros(400)])
+        self.assertAlmostEqual(
+            p3._arc_covered(rad, np.array([1.0, 0.0, 0.0]),
+                            np.array([0.0, 1.0, 0.0])), 360.0, places=9)
+
+    def test_arc_covered_reads_a_half_ring_as_180(self):
+        ang = np.linspace(0.0, math.pi, 200, endpoint=False)
+        rad = np.column_stack([np.cos(ang), np.sin(ang), np.zeros(200)])
+        self.assertAlmostEqual(
+            p3._arc_covered(rad, np.array([1.0, 0.0, 0.0]),
+                            np.array([0.0, 1.0, 0.0])), 180.0, places=9)
+
+    def test_arc_covered_does_not_read_two_opposite_patches_as_full(self):
+        # Taking min-to-max would call this 360 degrees. Counting occupied
+        # bins is what stops a pipe seen from one side reading as surrounded.
+        ang = np.concatenate([np.linspace(-0.1, 0.1, 50),
+                              np.linspace(math.pi - 0.1, math.pi + 0.1, 50)])
+        rad = np.column_stack([np.cos(ang), np.sin(ang), np.zeros(len(ang))])
+        self.assertLess(
+            p3._arc_covered(rad, np.array([1.0, 0.0, 0.0]),
+                            np.array([0.0, 1.0, 0.0])), 90.0)
+
+    def test_a_rejected_fit_still_gives_up_its_points(self):
+        # With the gate above anything reachable, every fit is rejected. If a
+        # rejected fit left its points behind, the next pass would find the
+        # same object and the loop would never end, so this is a termination
+        # test as much as a filtering one.
+        pts = _cyl((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), 0.015, 0.12, 900, seed=51)
+        boxes, info = p3.segment_cylinders(pts, 0.015, min_points=200,
+                                           min_arc_deg=361.0)
+        self.assertEqual(boxes, [])
+        self.assertGreaterEqual(info["thin_arc_rejected"], 1)
+        # The points really have to be consumed. Without this the loop could
+        # reject the same object 32 times, hit max_objects and still look
+        # tidy from the outside.
+        self.assertLess(info["unassigned"], len(pts) // 2)
+
+    # ---- routing and the CLI contract
+
+    def test_fit_boxes_says_which_mode_produced_the_boxes(self):
+        cloud = _flat_scene(seed=61)
+        boxes, info = p3.fit_boxes(cloud, min_points=100)
+        self.assertEqual(info["mode"], "proximity")
+        self.assertEqual(len(boxes), 1)
+        self.assertIn("roundness", boxes[0])
+        self.assertNotIn("arc_deg", boxes[0])
+
+        boxes, info = p3.fit_boxes(cloud, min_points=100, radius=0.015)
+        self.assertEqual(info["mode"], "cylinder")
+        self.assertEqual(len(boxes), 1)
+        self.assertIn("arc_deg", boxes[0])
+        self.assertIn("radial_rms", boxes[0])
+        self.assertNotIn("roundness", boxes[0])
+
+    def test_the_known_radius_beats_pca_on_a_truncated_shell(self):
+        # Removing the floor cuts the bottom off a pipe resting on it, and a
+        # PCA box fitted to that shell rides upward because the points it has
+        # are no longer symmetric about the axis. Knowing the radius removes
+        # that bias, so the cylinder centre must land closer in z.
+        cloud = _flat_scene(seed=71)
+        prox, _ = p3.fit_boxes(cloud, min_points=100)
+        cyl, _ = p3.fit_boxes(cloud, min_points=100, radius=0.015)
+        self.assertEqual((len(prox), len(cyl)), (1, 1))
+        self.assertLess(abs(float(cyl[0]["centre"][2]) - 0.015),
+                        abs(float(prox[0]["centre"][2]) - 0.015))
+
+    def test_a_radius_given_in_millimetres_is_refused(self):
+        import sys as _sys
+        saved = _sys.argv
+        try:
+            _sys.argv = ["pcd3d.py", "--pcd", "does-not-exist.pcd",
+                         "--cylinder-radius", "15"]
+            with self.assertRaises(SystemExit) as caught:
+                p3.main()
+            self.assertIn("METRES", str(caught.exception))
+        finally:
+            _sys.argv = saved
+
+    def test_a_binary_pcd_is_refused_rather_than_misparsed(self):
+        import os
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".pcd", delete=False,
+                                         encoding="utf-8") as fh:
+            fh.write("VERSION 0.7\nFIELDS x y z\nPOINTS 1\nDATA binary\n")
+            name = fh.name
+        try:
+            with self.assertRaises(SystemExit) as caught:
+                p3.read_pcd(name)
+            self.assertIn("ascii", str(caught.exception))
+        finally:
+            os.unlink(name)
+
+
+def _decoded(shape, H, W):
+    """A mask shape back as a full-frame boolean array."""
+    tight, left, top = ck.rle_decode(shape["points"])
+    full = np.zeros((H, W), dtype=bool)
+    full[top:top + tight.shape[0], left:left + tight.shape[1]] = tight
+    return full
+
+
+def _paint(shapes, H, W):
+    """Paint shapes the way CVAT's export does: sorted by z_order (a stable
+    sort, so ties keep creation order), and the later shape wins the pixel.
+    Returns the label id per pixel, 0 where nothing was painted."""
+    import cv2
+    out = np.zeros((H, W), np.int32)
+    for s in sorted(shapes, key=lambda s: s.get("z_order", 0)):
+        if s["type"] == "polygon":
+            m = np.zeros((H, W), np.uint8)
+            pts = np.round(np.array(s["points"]).reshape(-1, 2)).astype(np.int32)
+            cv2.fillPoly(m, [pts], 1)
+            out[m.astype(bool)] = s["label_id"]
+        elif s["type"] == "mask":
+            out[_decoded(s, H, W)] = s["label_id"]
+    return out
+
+
+class Layering(unittest.TestCase):
+    """B3: what the export paints, and which shape owns each pixel.
+
+    Measured on fixtures/segtest before the fix. With every shape at z 0,
+    CVAT's export painted the road polygon over 9,728 car and 4,275 person
+    pixels; the road polygon is an outer contour, so it covers the holes the
+    cars sit in. Separately, the rescued walker shared 2,206 px with the bus
+    region that had swallowed the walker.
+    """
+
+    @staticmethod
+    def _square(label, x, y, side, frame=0):
+        return ck.polygon(label, frame, [(x, y), (x + side, y),
+                                         (x + side, y + side), (x, y + side)])
+
+    def test_outline_area_of_a_square(self):
+        self.assertEqual(an.outline_area(self._square(1, 0, 0, 10)), 100.0)
+
+    def test_outline_area_does_not_depend_on_winding(self):
+        sq = self._square(1, 0, 0, 10)
+        pts = sq["points"]
+        rev = [v for i in range(len(pts) // 2 - 1, -1, -1)
+               for v in pts[2 * i:2 * i + 2]]
+        self.assertEqual(an.outline_area(dict(sq, points=rev)), 100.0)
+
+    def test_outline_area_of_a_triangle(self):
+        tri = ck.polygon(1, 0, [(0, 0), (4, 0), (0, 3)])
+        self.assertEqual(an.outline_area(tri), 6.0)
+
+    def test_outline_area_of_a_mask_counts_its_set_pixels_only(self):
+        m = np.zeros((20, 20), dtype=bool)
+        m[5, 5:9] = True
+        m[6, 5] = True
+        # Five pixels in a 4x2 crop. The crop bounds (5, 5, 8, 6) sit in
+        # points too, and counting them, or the off-runs, gives another number.
+        self.assertEqual(an.outline_area(ck.mask_shape(1, 0, m)), 5.0)
+
+    def test_a_shape_inside_another_is_drawn_above_it(self):
+        car = self._square(2, 30, 30, 10)      # created first: the bad order
+        road = self._square(1, 0, 0, 100)
+        an.layer_by_area([car, road])
+        self.assertGreater(car["z_order"], road["z_order"])
+
+    def test_three_deep_nesting_rises_inward(self):
+        person = self._square(3, 34, 34, 2)
+        road = self._square(1, 0, 0, 100)
+        car = self._square(2, 30, 30, 10)
+        an.layer_by_area([person, road, car])
+        self.assertLess(road["z_order"], car["z_order"])
+        self.assertLess(car["z_order"], person["z_order"])
+
+    def test_containment_is_never_inverted(self):
+        # Random chains of strictly nested squares, handed over in random
+        # order. Whatever the order, each must land above the one around it.
+        rng = np.random.default_rng(5)
+        for _ in range(40):
+            boxes, x, y, side = [], 0, 0, 400
+            while side > 4:
+                boxes.append((x, y, side))
+                d = int(rng.integers(1, side // 4 + 1))
+                x, y = x + d, y + d
+                side = side - 2 * d - int(rng.integers(0, 2))
+            shapes = [self._square(i + 1, bx, by, bs)
+                      for i, (bx, by, bs) in enumerate(boxes)]
+            an.layer_by_area([shapes[i] for i in rng.permutation(len(shapes))])
+            zs = [s["z_order"] for s in shapes]          # outermost first
+            self.assertEqual(zs, sorted(zs))
+            self.assertEqual(len(set(zs)), len(zs))
+
+    def test_z_values_are_distinct_and_start_at_zero(self):
+        shapes = [self._square(1, 20 * i, 0, 5 + i) for i in range(6)]
+        an.layer_by_area(shapes)
+        self.assertEqual(sorted(s["z_order"] for s in shapes), list(range(6)))
+
+    def test_equal_areas_keep_creation_order(self):
+        # Determinism: the same input has to give the same layers every run.
+        a, b = self._square(1, 0, 0, 10), self._square(2, 50, 0, 10)
+        an.layer_by_area([a, b])
+        self.assertEqual((a["z_order"], b["z_order"]), (0, 1))
+
+    def test_the_export_paints_the_car_not_the_road_over_it(self):
+        H, W = 60, 80
+        car = np.zeros((H, W), dtype=bool)
+        car[30:45, 30:55] = True
+        road = np.zeros((H, W), dtype=bool)
+        road[20:60, :] = True
+        road &= ~car                    # the segmenter's road has a car hole
+        shapes = (an.mask_shapes("seg", 2, 0, car, 20, 0.0015)
+                  + an.mask_shapes("seg", 1, 0, road, 20, 0.0015))
+        self.assertEqual(_paint(shapes, H, W)[37, 42], 1,
+                         "precondition: at z 0 the road paints over the car")
+        an.layer_by_area(shapes)
+        self.assertEqual(_paint(shapes, H, W)[37, 42], 2)
+
+    def test_a_rescue_never_takes_pixels_a_person_region_holds(self):
+        mk = np.zeros((10, 10), dtype=bool)
+        mk[2:8, 2:8] = True                         # 36
+        held = np.zeros((10, 10), dtype=bool)
+        held[2:4, 2:8] = True                       # 12 of them
+        got = an.settle_rescue(mk, held)
+        self.assertEqual(int(got.sum()), 24)
+        self.assertFalse((got & held).any())
+
+    def test_a_rescue_respects_the_bottom_cut(self):
+        mk = np.zeros((10, 10), dtype=bool)
+        mk[2:8, 2:8] = True
+        got = an.settle_rescue(mk, np.zeros((10, 10), dtype=bool), cut=6)
+        self.assertEqual(int(got.sum()), 24)        # rows 2..5 survive
+        self.assertFalse(got[6:].any())
+
+    def test_settle_rescue_leaves_its_inputs_alone(self):
+        mk = np.zeros((10, 10), dtype=bool)
+        mk[2:8, 2:8] = True
+        held = np.zeros((10, 10), dtype=bool)
+        held[2:4, 2:8] = True
+        saved = mk.copy(), held.copy()
+        an.settle_rescue(mk, held, cut=6)
+        self.assertTrue(np.array_equal(mk, saved[0]))
+        self.assertTrue(np.array_equal(held, saved[1]))
+
+    def test_mask_shapes_drops_a_mask_below_min_area(self):
+        m = np.zeros((20, 20), dtype=bool)
+        m[0:3, 0:3] = True                          # 9 px
+        self.assertEqual(an.mask_shapes("segmask", 1, 0, m, 10, 0.0015), [])
+        self.assertEqual(len(an.mask_shapes("segmask", 1, 0, m, 9, 0.0015)), 1)
+
+    def test_mask_shapes_gives_one_polygon_per_piece(self):
+        m = np.zeros((40, 40), dtype=bool)
+        m[2:12, 2:12] = True
+        m[20:35, 20:35] = True
+        got = an.mask_shapes("seg", 1, 0, m, 20, 0.0015)
+        self.assertEqual([s["type"] for s in got], ["polygon", "polygon"])
+
+    def test_z_order_must_be_a_whole_number(self):
+        # A numpy integer is refused too: json cannot serialise one, so it
+        # would fail at the push with no shape named.
+        for bad in (2.5, True, "3", np.int64(3)):
+            sh = self._square(1, 0, 0, 10)
+            sh["z_order"] = bad
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                ck.validate_shapes([sh])
+        sh = self._square(1, 0, 0, 10)
+        sh["z_order"] = 7
+        ck.validate_shapes([sh])
+
+
+class SegAdapterFrame(unittest.TestCase):
+    """adapter_seg's own per-frame wiring, run with stand-in models.
+
+    Each helper above can be right while the adapter wires them wrongly: it
+    can forget to take the rescued pixels away from the bus, take them even
+    when the rescue was never drawn, or never call layer_by_area. Those are
+    the failures this class is for. Every model is replaced by a stub that
+    returns a hand-made answer for one synthetic frame, so it runs in
+    milliseconds with no weights, no network and no GPU.
+    """
+
+    H, W = 60, 80
+
+    def _run(self, task, regions, persons=(), judge_person=None, extra=(),
+             **over):
+        import contextlib
+        import io
+        import sys
+        import types
+        from unittest import mock
+
+        H, W = self.H, self.W
+        names = []
+        for n, _ in regions:
+            if n not in names:
+                names.append(n)
+        seg = np.zeros((H, W), np.int64)
+        infos = []
+        for k, (n, m) in enumerate(regions, start=1):
+            seg[m] = k
+            infos.append({"id": k, "label_id": names.index(n)})
+
+        class Seg:
+            def cpu(self):
+                return self
+
+            def numpy(self):
+                return seg
+
+        class Proc:
+            def __call__(self, images=None, return_tensors=None):
+                return types.SimpleNamespace(to=lambda dev: {})
+
+            def post_process_panoptic_segmentation(self, out, target_sizes=None):
+                return [{"segmentation": Seg(), "segments_info": infos}]
+
+        class Model:
+            config = types.SimpleNamespace(id2label=dict(enumerate(names)))
+
+            def to(self, dev):
+                return self
+
+            def eval(self):
+                return self
+
+            def __call__(self, **kw):
+                return None
+
+        tf = types.ModuleType("transformers")
+        tf.AutoImageProcessor = types.SimpleNamespace(
+            from_pretrained=lambda n: Proc())
+        tf.Mask2FormerForUniversalSegmentation = types.SimpleNamespace(
+            from_pretrained=lambda n: Model())
+        tf.SegformerForSemanticSegmentation = None
+        tf.SegformerImageProcessor = None
+
+        torch = types.ModuleType("torch")
+        torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+        torch.no_grad = contextlib.nullcontext
+
+        kinds = ["person"] + sorted({e[0] for e in extra})
+
+        class Box:
+            def __init__(self, cls, p):
+                self.cls, self.xyxy, self.conf = cls, [list(p[:4])], p[4]
+
+        class Yolo:
+            names = dict(enumerate(kinds))
+
+            def __init__(self, weights):
+                pass
+
+            def predict(self, img, conf=0.25, verbose=False):
+                found = [Box(0, p) for p in persons if p[4] >= conf]
+                found += [Box(kinds.index(e[0]), e[1:]) for e in extra
+                          if e[5] >= conf]
+                return [types.SimpleNamespace(boxes=found)]
+
+        ul = types.ModuleType("ultralytics")
+        ul.YOLO = Yolo
+
+        jp = (np.zeros((H, W), dtype=bool) if judge_person is None
+              else judge_person)
+        judge = np.where(jp, an.CITYSCAPES19.index("person"), 0)
+
+        a = types.SimpleNamespace(
+            task=task, model="facebook/mask2former-stub", ensemble=[],
+            wanted=None, corroborate_classes=["person"], strict_classes=[],
+            corroborate_model="stub.pt", corroborate_conf=0.05,
+            recover_misses=True, recover_model="stub-segformer",
+            recover_conf=0.25, recover_min_share=0.30, trust_weights=False,
+            min_area=20.0, epsilon=0.0015, ignore_bottom=0.0,
+            min_agreement=0.0)
+        for k, v in over.items():
+            setattr(a, k, v)
+        label_map = {n: i + 1
+                     for i, n in enumerate(sorted(set(names) | {"person"}))}
+        frames = [{"index": 0, "name": "stub.png", "width": W, "height": H,
+                   "load": lambda: np.zeros((H, W, 3), np.uint8)}]
+        err = io.StringIO()
+        with mock.patch.dict(sys.modules, {"transformers": tf, "torch": torch,
+                                           "ultralytics": ul}), \
+                mock.patch.object(an, "load_semantic",
+                                  lambda m, dev: (lambda img: judge)), \
+                mock.patch.object(an, "resolve_weights", lambda w, t: w), \
+                contextlib.redirect_stderr(err):
+            shapes, _ = an.adapter_seg(frames, label_map, a)
+        return shapes, label_map, err.getvalue()
+
+    def _bus_and_walker(self):
+        # The fixture case in miniature: the panoptic model merged a walker
+        # into the neighbouring bus, the detector boxes the walker, and the
+        # second segmenter outlines the walker.
+        H, W = self.H, self.W
+        bus = np.zeros((H, W), dtype=bool)
+        bus[10:50, 10:70] = True
+        walker = np.zeros((H, W), dtype=bool)
+        walker[15:45, 60:70] = True
+        road = np.zeros((H, W), dtype=bool)
+        road[50:, :] = True
+        return bus, walker, road
+
+    def test_the_rescued_walker_and_the_bus_never_share_a_pixel(self):
+        bus, walker, road = self._bus_and_walker()
+        shapes, lm, err = self._run("segmask", [("bus", bus), ("road", road)],
+                                    persons=[(60, 15, 70, 45, 0.6)],
+                                    judge_person=walker)
+        people = [s for s in shapes if s["label_id"] == lm["person"]]
+        self.assertEqual(len(people), 1)
+        self.assertEqual(people[0]["score"], an.SCORE_REVIEW)
+        stack = np.stack([_decoded(s, self.H, self.W) for s in shapes])
+        self.assertLessEqual(int(stack.sum(axis=0).max()), 1,
+                             "two masks claim one pixel")
+        got_bus = [_decoded(s, self.H, self.W) for s in shapes
+                   if s["label_id"] == lm["bus"]]
+        self.assertEqual(len(got_bus), 1)
+        # The bus gave up exactly the walker: nothing lost, nothing added.
+        self.assertTrue(np.array_equal(
+            got_bus[0] | _decoded(people[0], self.H, self.W), bus))
+        self.assertIn("1 recovered", err)
+
+    def test_a_rescue_leaves_an_existing_person_region_its_pixels(self):
+        bus, walker, road = self._bus_and_walker()
+        head = np.zeros((self.H, self.W), dtype=bool)
+        head[15:18, 60:63] = True        # 9 px: 3% of the box, still an orphan
+        shapes, lm, _ = self._run(
+            "segmask", [("bus", bus), ("road", road), ("person", head)],
+            persons=[(60, 15, 70, 45, 0.6)], judge_person=walker,
+            min_area=5.0)
+        people = [_decoded(s, self.H, self.W) for s in shapes
+                  if s["label_id"] == lm["person"]]
+        self.assertEqual(sorted(int(p.sum()) for p in people), [9, 291])
+        stack = np.stack([_decoded(s, self.H, self.W) for s in shapes])
+        self.assertLessEqual(int(stack.sum(axis=0).max()), 1)
+
+    def test_a_rescue_too_small_to_draw_takes_nothing_and_is_reported(self):
+        bus, walker, road = self._bus_and_walker()
+        shapes, lm, err = self._run("segmask", [("bus", bus), ("road", road)],
+                                    persons=[(60, 15, 70, 45, 0.6)],
+                                    judge_person=walker, min_area=400.0)
+        self.assertFalse([s for s in shapes if s["label_id"] == lm["person"]])
+        got_bus = [_decoded(s, self.H, self.W) for s in shapes
+                   if s["label_id"] == lm["bus"]]
+        self.assertTrue(np.array_equal(got_bus[0], bus),
+                        "the bus lost pixels to a person nobody drew")
+        self.assertIn("1 left to draw by hand", err)
+
+    def test_only_a_drawn_rescue_takes_pixels_when_another_is_not(self):
+        # The case above alone cannot catch pixels taken for an undrawable
+        # rescue: with nothing rescued the regions skip the subtraction
+        # entirely. It shows only when one rescue is drawn and one is not,
+        # which is how the mutation harness found the gap.
+        bus, walker, road = self._bus_and_walker()
+        small = np.zeros((self.H, self.W), dtype=bool)
+        small[20:30, 20:26] = True                      # 60 px
+        shapes, lm, err = self._run(
+            "segmask", [("bus", bus), ("road", road)],
+            persons=[(20, 20, 26, 30, 0.6), (60, 15, 70, 45, 0.6)],
+            judge_person=walker | small, min_area=100.0)
+        people = [_decoded(s, self.H, self.W) for s in shapes
+                  if s["label_id"] == lm["person"]]
+        self.assertEqual([int(p.sum()) for p in people], [300])
+        got_bus = [_decoded(s, self.H, self.W) for s in shapes
+                   if s["label_id"] == lm["bus"]]
+        self.assertTrue(np.array_equal(got_bus[0], bus & ~walker),
+                        "the bus gave up pixels of the person nobody drew")
+        self.assertIn("1 recovered", err)
+        self.assertIn("1 left to draw by hand", err)
+
+    def _two_piece_bus(self):
+        # B9b in miniature: a segment that is a real bus in one place and a
+        # stray piece somewhere else. The detector boxes only the real bus.
+        bus = np.zeros((self.H, self.W), dtype=bool)
+        bus[10:30, 10:40] = True
+        bus[40:52, 55:75] = True
+        return bus
+
+    def test_a_stray_piece_of_a_confirmed_region_lands_in_review(self):
+        shapes, lm, err = self._run(
+            "seg", [("bus", self._two_piece_bus())],
+            extra=[("bus", 10, 10, 41, 31, 0.8)],
+            corroborate_classes=["person", "bus"], min_area=20.0)
+        scores = sorted(s["score"] for s in shapes if s["label_id"] == lm["bus"])
+        self.assertEqual(scores, [an.SCORE_REVIEW, an.SCORE_CONFIRMED])
+        self.assertIn("1 piece(s) of confirmed regions left for review", err)
+
+    def test_segmask_keeps_one_verdict_for_the_whole_region(self):
+        # A mask's points are run lengths, not coordinates. Read as a box they
+        # make one huge rectangle that swallows any detector box, so a leak
+        # would still say "confirmed" here and pass on luck; the mutation
+        # harness found exactly that. The spy turns any call into a failure.
+        from unittest import mock
+        with mock.patch.object(an, "piece_score",
+                               side_effect=AssertionError("piece_score ran on a mask")):
+            shapes, lm, _ = self._run(
+                "segmask", [("bus", self._two_piece_bus())],
+                extra=[("bus", 10, 10, 41, 31, 0.8)],
+                corroborate_classes=["person", "bus"], min_area=20.0)
+        got = [s for s in shapes if s["label_id"] == lm["bus"]]
+        self.assertEqual([s["score"] for s in got], [an.SCORE_CONFIRMED])
+
+    def test_piece_box_reads_pixel_edges_as_inclusive_pixels(self):
+        self.assertEqual(an.piece_box([2.0, 4.0, 5.0, 4.0, 5.0, 6.0, 2.0, 6.0]),
+                         (2, 4, 4, 5))
+        self.assertEqual(an.piece_box([2.0, 4.0, 4.3, 4.0, 4.3, 6.0]),
+                         (2, 4, 4, 5))
+
+    def test_a_car_on_the_road_exports_as_car(self):
+        H, W = self.H, self.W
+        car = np.zeros((H, W), dtype=bool)
+        car[30:45, 30:55] = True
+        road = np.zeros((H, W), dtype=bool)
+        road[20:, :] = True
+        road &= ~car
+        # The car comes first: the order that let the road paint over it.
+        shapes, lm, _ = self._run("seg", [("car", car), ("road", road)])
+        painted = _paint(shapes, H, W)
+        self.assertEqual(painted[37, 42], lm["car"])
+        self.assertEqual(painted[25, 5], lm["road"])
+        self.assertEqual(sorted(s["z_order"] for s in shapes),
+                         list(range(len(shapes))))
+
+
+class ThingCorroboration(unittest.TestCase):
+    """B9: vehicles are checked by the detector too, not only people.
+
+    Measured on segtest, every car/bus/truck/train region labelled by eye:
+    the detector left 3 of 37 unconfirmed, and all 3 were wrong (a kiosk
+    called truck, a city bus called train, part of the kiosk's cart called
+    car). No correct vehicle region was left unconfirmed.
+    """
+
+    def test_the_default_checks_every_class_a_detector_can_name(self):
+        self.assertEqual(set(an.csv_list(an.DEFAULT_CORROBORATE)),
+                         set(an.CORROBORATORS))
+
+    def test_the_demo_harness_uses_the_same_default(self):
+        import demo
+        self.assertEqual(set(demo.Args("segmask", "m").corroborate_classes),
+                         set(an.CORROBORATORS))
+
+    def test_one_polygon_simplification_default_everywhere(self):
+        # B13 measured 0.0007 against CVAT's rasteriser; a harness still on
+        # the old 0.0015 would quietly draw coarser polygons than the CLI.
+        import demo
+        self.assertEqual(an.DEFAULT_EPSILON, 0.0007)
+        self.assertEqual(demo.Args("seg", "m").epsilon, an.DEFAULT_EPSILON)
+        import os
+        here = os.path.dirname(os.path.abspath(an.__file__))
+        with open(os.path.join(here, "localcheck.py"), encoding="utf-8") as fh:
+            self.assertIn("default=an.DEFAULT_EPSILON", fh.read())
+
+    def test_a_bus_box_does_not_vouch_for_a_train(self):
+        # The measured case: a city bus the segmenter called train. The
+        # detector boxed it as a bus, which must not confirm a train.
+        box = (100, 100, 200, 180)
+        dets = {"bus": [[100.0, 100.0, 201.0, 181.0]]}
+        verdict, score = an.region_verdict("train", box, dets,
+                                           check={"train"}, strict=set())
+        self.assertEqual((verdict, score), ("review", an.SCORE_REVIEW))
+
+    def test_a_car_box_confirms_a_car(self):
+        box = (10, 10, 50, 40)
+        dets = {"car": [[10.0, 10.0, 51.0, 41.0]]}
+        self.assertEqual(an.region_verdict("car", box, dets, check={"car"},
+                                           strict=set()),
+                         ("confirmed", an.SCORE_CONFIRMED))
+
+
+class PixelOutline(unittest.TestCase):
+    """B3b: polygons in the pixel convention CVAT's export reads.
+
+    CVAT's export rasterises a polygon with pycocotools, which keeps pixel
+    (i, j) when its centre (i + 0.5, j + 0.5) is inside. The check here uses
+    cv2.pointPolygonTest on those centres: the same rule, different code, so
+    a bug in our outline cannot hide behind the library it is meant for.
+    """
+
+    @staticmethod
+    def _by_centres(polys, H, W):
+        """Pixels whose centre is strictly inside any polygon; also counts
+        centres lying exactly ON an edge, which an exact outline never has."""
+        import cv2
+        got = np.zeros((H, W), dtype=bool)
+        on_edge = 0
+        for pts in polys:
+            c = np.asarray(pts, dtype=np.float32).reshape(-1, 1, 2)
+            for j in range(H):
+                for i in range(W):
+                    r = cv2.pointPolygonTest(c, (i + 0.5, j + 0.5), False)
+                    if r > 0:
+                        got[j, i] = True
+                    elif r == 0:
+                        on_edge += 1
+        return got, on_edge
+
+    def test_a_block_is_outlined_on_its_pixel_edges(self):
+        m = np.zeros((10, 10), dtype=bool)
+        m[4:6, 2:5] = True                     # rows 4-5, columns 2-4
+        polys = an.mask_to_polygons(m, 1, 0.0015)
+        self.assertEqual(len(polys), 1)
+        xy = np.asarray(polys[0])
+        self.assertEqual((xy[:, 0].min(), xy[:, 1].min()), (2.0, 4.0))
+        self.assertEqual((xy[:, 0].max(), xy[:, 1].max()), (5.0, 6.0))
+
+    def test_centre_sampling_gives_back_exactly_the_same_pixels(self):
+        m = np.zeros((16, 16), dtype=bool)
+        m[3:10, 3:6] = True                    # an L: an upright bar ...
+        m[7:10, 6:12] = True                   # ... and a foot
+        got, on_edge = self._by_centres(an.mask_to_polygons(m, 1, 0.0015), 16, 16)
+        self.assertEqual(on_edge, 0, "a pixel centre sits on the outline")
+        self.assertTrue(np.array_equal(got, m))
+
+    def test_a_self_crossing_outline_is_repaired_not_halved(self):
+        # A bow-tie: two triangles of area 25 meeting at (5, 5). Filled as is,
+        # a crossing ring loses a lobe; repaired, both survive.
+        bow = [(0, 0), (10, 10), (10, 0), (0, 10)]
+        out = an.pixel_outline(bow, 1)
+        from shapely.geometry import Polygon
+        self.assertTrue(all(Polygon(p).is_valid for p in out))
+        self.assertGreater(sum(Polygon(p).area for p in out), 50.0)
+
+    def test_a_piece_under_min_area_is_dropped(self):
+        tiny = [(0, 0), (2, 0), (2, 2), (0, 2)]      # grows to 3 x 3 = 9 px2
+        self.assertEqual(an.pixel_outline(tiny, 50), [])
+        self.assertEqual(len(an.pixel_outline(tiny, 5)), 1)
+
+    def test_a_sharp_corner_never_pokes_past_the_frame(self):
+        # A thin triangle whose tip sits on the last column and the last row.
+        # Grown and mitred, the tip reaches about half a pixel past the frame;
+        # the clip has to bring it back to the edge exactly. The first version
+        # of this test used a pixel wedge, whose tip traced as a one-pixel
+        # spike that never overshot, so deleting the clip changed nothing and
+        # the mutation harness said so.
+        W, H = 60, 40
+        right = [(0.0, 0.0), (W - 1.0, 5.0), (0.0, 10.0)]
+        free = an.pixel_outline(right, 1)                 # control: no clip
+        self.assertGreater(max(p[0] for poly in free for p in poly), W)
+        clipped = an.pixel_outline(right, 1, W, H)
+        self.assertEqual(max(p[0] for poly in clipped for p in poly), float(W))
+        down = [(0.0, 0.0), (5.0, H - 1.0), (10.0, 0.0)]
+        self.assertGreater(max(p[1] for poly in an.pixel_outline(down, 1)
+                               for p in poly), H)
+        self.assertEqual(max(p[1] for poly in an.pixel_outline(down, 1, W, H)
+                             for p in poly), float(H))
+
+
+class BoxJudge(unittest.TestCase):
+    """B6: a second detector reviews the bbox boxes.
+
+    Measured on segtest, yolo11n proposing and yolo11s judging: 4 of 40
+    boxes unconfirmed, and all 4 needed fixing (an SUV called bus, a bus roof
+    called car, a "bus" over an empty median, a pedestrian boxed head to
+    waist). Confidence could not find them. Nothing is deleted by default.
+    """
+
+    def test_a_box_every_judge_holds_is_confirmed(self):
+        self.assertEqual(an.box_score(1.0), an.SCORE_CONFIRMED)
+
+    def test_exactly_half_the_judges_still_confirms(self):
+        self.assertEqual(an.box_score(0.5), an.SCORE_CONFIRMED)
+
+    def test_a_box_no_judge_holds_lands_in_review(self):
+        self.assertEqual(an.box_score(0.0), an.SCORE_REVIEW)
+        self.assertLess(an.box_score(0.0), 0.5)    # the documented filter
+
+    @staticmethod
+    def _ns(**kw):
+        import types
+        base = dict(job=None, images=None, push=False, clear=False, stats=False,
+                    dry_run=False, model=None, classes=None, ensemble=None,
+                    task="bbox")
+        base.update(kw)
+        return types.SimpleNamespace(**base)
+
+    SPEC = {"default_model": "owner/bdd-model", "judges": ["yolo11s.pt"]}
+
+    def test_bbox_runs_its_registry_judge_by_default(self):
+        a = an.resolve_options(self._ns(model="yolo11n.pt"), self.SPEC)
+        self.assertEqual(a.ensemble, ["yolo11s.pt"])
+
+    def test_a_judge_that_is_the_primary_model_is_left_out(self):
+        a = an.resolve_options(self._ns(model="weights/yolo11s.pt"), self.SPEC)
+        self.assertEqual(a.ensemble, [])
+
+    def test_an_empty_ensemble_switches_the_judge_off(self):
+        a = an.resolve_options(self._ns(model="yolo11n.pt", ensemble=""), self.SPEC)
+        self.assertEqual(a.ensemble, [])
+
+    def test_an_explicit_ensemble_wins(self):
+        a = an.resolve_options(self._ns(model="yolo11n.pt", ensemble="a.pt,b.pt"),
+                               self.SPEC)
+        self.assertEqual(a.ensemble, ["a.pt", "b.pt"])
+
+    def test_seg_keeps_its_judges_opt_in(self):
+        spec = {"default_model": "m2f", "judges": ["segformer"]}
+        a = an.resolve_options(self._ns(task="seg"), spec)
+        self.assertEqual(a.ensemble, [])
+
+    def _run(self, ensemble, min_agreement=0.0):
+        import contextlib
+        import io
+        import sys
+        import types
+        from unittest import mock
+
+        names = {"primary.pt": {0: "car", 1: "bus", 2: "rider"},
+                 "judge.pt": {0: "car", 1: "bus"}}
+        found = {"primary.pt": [(0, [10, 10, 50, 40]),      # car, judge agrees
+                                (1, [60, 10, 120, 60]),     # bus, judge has none
+                                (2, [130, 20, 150, 90])],   # rider, judge can't say
+                 "judge.pt": [(0, [11, 11, 51, 41])]}
+
+        class Box:
+            def __init__(self, cls, xyxy):
+                self.cls, self.xyxy, self.conf = cls, [xyxy], 0.9
+
+        class Yolo:
+            def __init__(self, weights):
+                self.weights = weights
+                self.names = names[weights]
+
+            def predict(self, img, conf=0.25, verbose=False):
+                return [types.SimpleNamespace(
+                    boxes=[Box(c, b) for c, b in found[self.weights]])]
+
+        ul = types.ModuleType("ultralytics")
+        ul.YOLO = Yolo
+        a = types.SimpleNamespace(model="primary.pt", trust_weights=False,
+                                  ensemble=ensemble, wanted=None, conf=0.25,
+                                  iou_match=0.5, min_agreement=min_agreement)
+        frames = [{"index": 0, "name": "stub.png", "width": 160, "height": 100,
+                   "load": lambda: np.zeros((100, 160, 3), np.uint8)}]
+        label_map = {"car": 1, "bus": 2, "rider": 3}
+        err = io.StringIO()
+        with mock.patch.dict(sys.modules, {"ultralytics": ul}), \
+                mock.patch.object(an, "resolve_weights", lambda w, t: w), \
+                contextlib.redirect_stderr(err):
+            shapes, _ = an.adapter_bbox(frames, label_map, a)
+        by = {s["label_id"]: s for s in shapes}
+        return by, err.getvalue()
+
+    def test_the_judge_writes_a_score_on_every_box_it_can_name(self):
+        by, err = self._run(["judge.pt"])
+        self.assertEqual(by[1]["score"], an.SCORE_CONFIRMED)    # car
+        self.assertEqual(by[2]["score"], an.SCORE_REVIEW)       # bus
+        self.assertIn("1 left for review", err)
+
+    def test_a_class_no_judge_can_name_gets_no_score_and_is_kept(self):
+        by, err = self._run(["judge.pt"])
+        self.assertIn(3, by)                                    # rider kept
+        self.assertNotIn("score", by[3])
+        self.assertIn("1 of a class no judge can name", err)
+
+    def test_min_agreement_still_drops_but_never_an_unnameable_class(self):
+        by, _ = self._run(["judge.pt"], min_agreement=0.5)
+        self.assertEqual(sorted(by), [1, 3])                    # bus dropped
+
+    def test_without_a_judge_no_box_claims_a_score(self):
+        by, err = self._run([])
+        self.assertEqual(len(by), 3)
+        self.assertFalse(any("score" in s for s in by.values()))
+        self.assertIn("no judge detector", err)
+
+
+class PoseHiddenJoints(unittest.TestCase):
+    """B15: pose writes only the joints the model saw.
+
+    A points shape cannot say that one of its points is hidden, and the model
+    writes a plausible coordinate for a joint it cannot see. On every fixture
+    with people (yolo11x-pose, each joint labelled by eye) 84 of 323 points
+    marked joints that are not in the picture: knees below a portrait's frame
+    placed on the jacket, the faces of people walking away, every joint of a
+    raised fist taken for a person. The skeleton task's rule, --kp-conf 0.5
+    and --min-joints 5, removes all 84 and costs 2 of the 6 hidden joints a
+    person could still place (two hips at 0.41 and 0.48).
+    """
+
+    HIGH, LOW = 0.9, 0.1
+    HIDDEN = (0, 13, 14, 15, 16)          # nose, knees, ankles
+
+    def _person(self, hidden=HIDDEN, low=LOW):
+        xy = np.array([[100.0 + 10 * j, 50.0 + 5 * j] for j in range(17)], np.float32)
+        conf = np.array([low if j in hidden else self.HIGH for j in range(17)],
+                        np.float32)
+        return xy, conf
+
+    def _yolo(self, people):
+        import types
+        xy = np.stack([p[0] for p in people])
+        cf = np.stack([p[1] for p in people])
+
+        class Yolo:
+            def __init__(self, weights):
+                self.weights = weights
+
+            def predict(self, img, conf=0.25, verbose=False):
+                return [types.SimpleNamespace(
+                    keypoints=types.SimpleNamespace(xy=xy, conf=cf))]
+        mod = types.ModuleType("ultralytics")
+        mod.YOLO = Yolo
+        return mod
+
+    def _run(self, task, people, kp_conf=0.5, min_joints=5, ensemble=()):
+        import contextlib
+        import io
+        import sys
+        import types
+        from unittest import mock
+        a = types.SimpleNamespace(model="pose.pt", trust_weights=False,
+                                  ensemble=list(ensemble), point_label="person",
+                                  skeleton_label="person", conf=0.25, kp_tol=0.25,
+                                  min_agreement=0.0, kp_conf=kp_conf,
+                                  min_joints=min_joints)
+        frames = [{"index": 0, "name": "stub.png", "width": 400, "height": 300,
+                   "load": lambda: np.zeros((300, 400, 3), np.uint8)}]
+        err = io.StringIO()
+        with mock.patch.dict(sys.modules, {"ultralytics": self._yolo(people)}), \
+                mock.patch.object(an, "resolve_weights", lambda w, t: w), \
+                contextlib.redirect_stderr(err):
+            shapes, _ = an.ADAPTERS[task](frames, {"person": 7}, a)
+        return shapes, err.getvalue()
+
+    def test_a_joint_below_kp_conf_is_left_out_and_order_is_kept(self):
+        xy, _ = self._person()
+        shapes, _ = self._run("pose", [self._person()])
+        self.assertEqual(len(shapes), 1)
+        want = [float(v) for j in range(17) if j not in self.HIDDEN for v in xy[j]]
+        self.assertEqual(shapes[0]["points"], want)
+
+    def test_a_figure_with_too_few_joints_seen_is_dropped(self):
+        # The raised fist: one joint above 0.5, sixteen below.
+        fist = self._person(hidden=tuple(range(16)))
+        shapes, err = self._run("pose", [fist, self._person()])
+        self.assertEqual(len(shapes), 1)
+        self.assertEqual(len(shapes[0]["points"]), 2 * 12)
+        self.assertIn("1 figure(s) had fewer than 5 joints", err)
+
+    def test_kp_conf_zero_and_min_joints_zero_keep_every_joint(self):
+        shapes, _ = self._run("pose", [self._person()], kp_conf=0.0, min_joints=0)
+        self.assertEqual(len(shapes[0]["points"]), 2 * 17)
+
+    def test_never_an_empty_points_shape(self):
+        nobody = self._person(hidden=tuple(range(17)))
+        shapes, _ = self._run("pose", [nobody], min_joints=0)
+        self.assertEqual(shapes, [])
+
+    def test_the_run_reports_how_many_joints_it_left_out(self):
+        _, err = self._run("pose", [self._person()])
+        self.assertIn("5 hidden joint(s) left out of 1 figure(s)", err)
+
+    def test_pose_and_skeleton_agree_on_which_joints_a_person_has(self):
+        people = [self._person(), self._person(hidden=(3, 4, 9, 10, 11, 12))]
+        pose, _ = self._run("pose", people)
+        skel, _ = self._run("skeleton", people)
+        self.assertEqual([len(s["points"]) // 2 for s in pose],
+                         [sum(not e["outside"] for e in s["elements"]) for s in skel])
+
+    def test_judges_still_compare_all_17_joints(self):
+        # judge_skeleton pairs joints by position, so it must get the full
+        # set; filtering first would make every judged person disagree.
+        from unittest import mock
+        lengths = []
+        real = an.judge_skeleton
+
+        def spy(pts, judge_sets, tol):
+            lengths.append(len(pts))
+            return real(pts, judge_sets, tol)
+        with mock.patch.object(an, "judge_skeleton", spy):
+            shapes, _ = self._run("pose", [self._person()], ensemble=["judge.pt"])
+        self.assertEqual(lengths, [17])
+        self.assertEqual(len(shapes), 1)
+
+    def test_seen_rule_boundaries(self):
+        xy = [(10.0, 20.0), (0.0, 0.0), (5.0, 5.0)]
+        self.assertEqual(an.joints_seen(xy, [0.5, 1.0, 0.49], 0.5), [True, False, False])
+        self.assertEqual(an.joints_seen(xy, None, 0.5), [True, False, True])
+
+    def test_default_keeps_a_figure_seen_in_part_and_drops_a_fist(self):
+        # B18: on COCO, every figure with 3-4 joints seen was a real person
+        # seen in part (a back view, legs below a curtain); the fist has 1.
+        part = self._person(hidden=tuple(j for j in range(17) if j not in (2, 4, 6)))
+        fist = self._person(hidden=tuple(range(16)))
+        shapes, _ = self._run("pose", [part, fist], min_joints=an.DEFAULT_MIN_JOINTS)
+        self.assertEqual([len(s["points"]) // 2 for s in shapes], [3])
+
+    def test_one_min_joints_default_everywhere(self):
+        import demo
+        import os
+        self.assertEqual(an.DEFAULT_MIN_JOINTS, 3)
+        self.assertEqual(demo.Args("pose", "m").min_joints, an.DEFAULT_MIN_JOINTS)
+        here = os.path.dirname(os.path.abspath(an.__file__))
+        with open(os.path.join(here, "localcheck.py"), encoding="utf-8") as fh:
+            self.assertIn("default=an.DEFAULT_MIN_JOINTS", fh.read())
+        with open(os.path.join(here, "annotate.py"), encoding="utf-8") as fh:
+            self.assertIn('"--min-joints", type=int, default=DEFAULT_MIN_JOINTS', fh.read())
+
+
+class HandSecondPass(unittest.TestCase):
+    """B16: hands MediaPipe's default misses, added and flagged, never swapped.
+
+    Measured: the default 0.5 found 2 of the 5 visible hands on the fixtures.
+    A pass at 0.3 finds 4, and on 140 COCO photos its extra hands were 16
+    right of 18 once the 2 duplicates (IoU 0.64 and 0.53 with a hand already
+    found) were dropped. So the default pass is kept exactly, the low pass
+    may only add a hand nothing overlaps, and an added hand is scored 0.4.
+    """
+
+    W, H = 400, 300
+
+    @staticmethod
+    def _hand(x0, y0, size=40.0, W=400, H=300):
+        import types
+        return [types.SimpleNamespace(x=(x0 + size * (j % 5) / 4.0) / W,
+                                      y=(y0 + size * (j // 5) / 4.0) / H)
+                for j in range(21)]
+
+    def _run(self, kind="hand", hand_conf=0.3):
+        import contextlib
+        import io
+        import types
+        from unittest import mock
+        A = self._hand(50, 50)
+        A_again = self._hand(54, 52)             # IoU about 0.75 with A
+        B = self._hand(250, 150)                 # a hand only the low pass finds
+        B_again = self._hand(253, 153)           # ...found twice by that pass
+        calls = []
+
+        class Det:
+            def __init__(self, conf):
+                self.conf = conf
+
+            def detect(self, image):
+                found = [A] if self.conf is None else [A, A_again, B, B_again]
+                key = "hand_landmarks" if kind == "hand" else "face_landmarks"
+                return types.SimpleNamespace(**{key: found})
+
+        mp = types.SimpleNamespace(Image=lambda image_format, data: data,
+                                   ImageFormat=types.SimpleNamespace(SRGB=1))
+
+        def fake(k, limit, min_conf=None):
+            calls.append((k, min_conf))
+            return mp, Det(min_conf)
+        a = types.SimpleNamespace(max_subjects=10, point_label=None, hand_conf=hand_conf)
+        frames = [{"index": 0, "name": "stub.png", "width": self.W, "height": self.H,
+                   "load": lambda: np.zeros((self.H, self.W, 3), np.uint8)}]
+        err = io.StringIO()
+        attr = "hand_landmarks" if kind == "hand" else "face_landmarks"
+        with mock.patch.object(an, "_mp_landmarker", fake), \
+                contextlib.redirect_stderr(err):
+            shapes, _ = an._mp_adapter(kind, frames, {kind: 3}, a, kind, attr)
+        return shapes, calls, err.getvalue()
+
+    def test_default_hands_unchanged_extra_hand_flagged_duplicate_dropped(self):
+        shapes, calls, err = self._run()
+        self.assertEqual(len(shapes), 2)
+        self.assertNotIn("score", shapes[0])                   # A, as before
+        self.assertEqual(shapes[1]["score"], an.SCORE_REVIEW)  # B, added
+        self.assertAlmostEqual(shapes[1]["points"][0], 250.0, places=3)
+        self.assertEqual(calls, [("hand", None), ("hand", 0.3)])
+        self.assertIn("1 hand(s) found only below MediaPipe's default", err)
+
+    def test_hand_conf_at_the_default_runs_one_pass(self):
+        shapes, calls, err = self._run(hand_conf=0.5)
+        self.assertEqual(calls, [("hand", None)])
+        self.assertEqual(len(shapes), 1)
+        self.assertNotIn("found only below", err)
+
+    def test_face_never_gets_a_second_pass(self):
+        shapes, calls, _ = self._run(kind="face")
+        self.assertEqual(calls, [("face", None)])
+        self.assertFalse(any("score" in s for s in shapes))
+
+    def test_the_landmarker_receives_the_confidence(self):
+        import sys
+        import types
+        from unittest import mock
+        seen = []
+        vision = types.ModuleType("mediapipe.tasks.python.vision")
+
+        def options(**kw):
+            seen.append(kw)
+            return kw
+        vision.HandLandmarkerOptions = options
+        vision.FaceLandmarkerOptions = options
+        vision.HandLandmarker = types.SimpleNamespace(create_from_options=lambda o: o)
+        vision.FaceLandmarker = types.SimpleNamespace(create_from_options=lambda o: o)
+        mp_python = types.ModuleType("mediapipe.tasks.python")
+        mp_python.BaseOptions = lambda model_asset_path: model_asset_path
+        mp_python.vision = vision
+        tasks = types.ModuleType("mediapipe.tasks")
+        tasks.python = mp_python
+        mp = types.ModuleType("mediapipe")
+        mp.tasks = tasks
+        mods = {"mediapipe": mp, "mediapipe.tasks": tasks,
+                "mediapipe.tasks.python": mp_python,
+                "mediapipe.tasks.python.vision": vision}
+        with mock.patch.dict(sys.modules, mods), \
+                mock.patch.object(an, "ensure_mediapipe_model", lambda k: k + ".task"):
+            an._mp_landmarker("hand", 10, 0.3)
+            an._mp_landmarker("hand", 10)
+            an._mp_landmarker("face", 10)
+        self.assertEqual(seen[0]["min_hand_detection_confidence"], 0.3)
+        self.assertEqual(seen[0]["min_hand_presence_confidence"], 0.3)
+        self.assertNotIn("min_hand_detection_confidence", seen[1])
+        self.assertNotIn("min_hand_detection_confidence", seen[2])
+
+    def test_one_hand_conf_default_everywhere(self):
+        import demo
+        import os
+        self.assertEqual(an.DEFAULT_HAND_CONF, 0.3)
+        self.assertEqual(an.MEDIAPIPE_DEFAULT_CONF, 0.5)
+        self.assertEqual(demo.Args("hand", "m").hand_conf, an.DEFAULT_HAND_CONF)
+        here = os.path.dirname(os.path.abspath(an.__file__))
+        with open(os.path.join(here, "localcheck.py"), encoding="utf-8") as fh:
+            self.assertIn("default=an.DEFAULT_HAND_CONF", fh.read())
+        with open(os.path.join(here, "annotate.py"), encoding="utf-8") as fh:
+            self.assertIn('"--hand-conf", type=float, default=DEFAULT_HAND_CONF', fh.read())
+
+    def test_landmark_box(self):
+        self.assertEqual(an.landmark_box([(3, 9), (1, 4), (7, 2)]), (1, 2, 7, 9))
+
+
+class CuboidCorroboration(unittest.TestCase):
+    """B21: cuboids get the detector check seg uses.
+
+    Measured on 27 cuboids over 7 dashcam frames, each looked at: the 15 a
+    same-class yolo11s box covered were all real; the 12 it did not included
+    all three clear errors (a hedge called car, a snowy kerb, a bus called
+    car). Uncovered cuboids are kept and scored 0.4, not deleted.
+    """
+
+    A = [(100, 100), (140, 100), (140, 130), (100, 130)] * 2     # a car, covered
+    B = [(300, 100), (340, 100), (340, 130), (300, 130)] * 2     # the hedge
+    P = [(200, 60), (212, 60), (212, 120), (200, 120)] * 2       # a pedestrian
+
+    def _run(self, check=("car", "person"), strict=()):
+        import contextlib
+        import io
+        import sys
+        import types
+        from unittest import mock
+        built = []
+
+        class Box:
+            def __init__(self, cls, xyxy):
+                self.cls, self.xyxy = cls, [xyxy]
+
+        class Yolo:
+            names = {0: "car", 1: "person"}
+
+            def __init__(self, weights):
+                built.append(weights)
+
+            def predict(self, img, conf=0.25, verbose=False):
+                return [types.SimpleNamespace(boxes=[Box(0, [98, 98, 142, 132]),
+                                                     Box(1, [198, 58, 214, 122])])]
+        ul = types.ModuleType("ultralytics")
+        ul.YOLO = Yolo
+        dets = [{"score": 0.9, "name": n, "xyz": pts, "whl": None, "theta": 0.0}
+                for n, pts in (("car", self.A), ("car", self.B), ("pedestrian", self.P))]
+        a = types.SimpleNamespace(model="m.onnx", hfov=81.0, ignore_bottom=0.0, conf=0.25,
+                                  wanted=None, corroborate_classes=list(check),
+                                  strict_classes=list(strict),
+                                  corroborate_model="yolo11s.pt", corroborate_conf=0.05,
+                                  trust_weights=False)
+        frames = [{"index": 0, "name": "stub.png", "width": 400, "height": 300,
+                   "load": lambda: np.zeros((300, 400, 3), np.uint8)}]
+        err = io.StringIO()
+        with mock.patch.dict(sys.modules, {"ultralytics": ul}), \
+                mock.patch.object(an, "mono3d_session", lambda p: (None, 576, 768)), \
+                mock.patch.object(an, "mono3d_detect", lambda *x: (dets, None)), \
+                mock.patch.object(an, "cuboid_corners", lambda xyz, whl, th, P: list(xyz)), \
+                mock.patch.object(an, "resolve_weights", lambda w, t: w), \
+                contextlib.redirect_stderr(err):
+            shapes, _ = an.adapter_cuboid(frames, {"car": 1, "pedestrian": 2}, a)
+        return shapes, built, err.getvalue()
+
+    def test_covered_confirmed_uncovered_flagged_pedestrian_checked_as_person(self):
+        shapes, built, err = self._run()
+        self.assertEqual([s.get("score") for s in shapes],
+                         [an.SCORE_CONFIRMED, an.SCORE_REVIEW, an.SCORE_CONFIRMED])
+        self.assertEqual(built, ["yolo11s.pt"])
+        self.assertIn("1 of 3 cuboid(s) no yolo11s.pt box covers", err)
+
+    def test_strict_drops_the_uncovered_cuboid(self):
+        shapes, _, err = self._run(strict=("car",))
+        self.assertEqual(len(shapes), 2)
+        self.assertIn("1 dropped as strict", err)
+
+    def test_switched_off_builds_no_detector_and_writes_no_score(self):
+        shapes, built, _ = self._run(check=())
+        self.assertEqual(built, [])
+        self.assertEqual(len(shapes), 3)
+        self.assertFalse(any("score" in s for s in shapes))
+
+    def test_cuboid_box_is_clipped_to_the_frame(self):
+        pts = [(-20, 10), (50, -5), (420, 200), (30, 330)]
+        self.assertEqual(an.cuboid_box(pts, 400, 300), (0, 0, 399, 299))
+
+
+class ModelPathsFromAnotherFolder(unittest.TestCase):
+    """B20: run from any other folder, model files beside the script are used.
+
+    Measured: from another folder a bare 'yolo11x-pose.pt' was not found, and
+    ultralytics would have downloaded 118 MB from GitHub into that folder
+    although the file sits beside annotate.py; the cuboid model failed with
+    "no such model file". A file in the working folder must still win.
+    """
+
+    def setUp(self):
+        import os
+        import tempfile
+        self.cwd = os.getcwd()
+        self.tool = tempfile.mkdtemp()
+        self.work = tempfile.mkdtemp()
+        os.makedirs(os.path.join(self.tool, "models"))
+        for rel in ("w.pt", os.path.join("models", "m.onnx")):
+            with open(os.path.join(self.tool, rel), "wb") as fh:
+                fh.write(b"x")
+        self.old_here = an.HERE
+        an.HERE = self.tool
+        os.chdir(self.work)
+
+    def tearDown(self):
+        import os
+        import shutil
+        os.chdir(self.cwd)
+        an.HERE = self.old_here
+        shutil.rmtree(self.tool, ignore_errors=True)
+        shutil.rmtree(self.work, ignore_errors=True)
+
+    def test_a_bare_weights_name_resolves_beside_the_script(self):
+        import os
+        self.assertEqual(an.resolve_weights("w.pt"), os.path.join(self.tool, "w.pt"))
+
+    def test_a_file_in_the_working_folder_still_wins(self):
+        with open("w.pt", "wb") as fh:
+            fh.write(b"y")
+        self.assertEqual(an.resolve_weights("w.pt"), "w.pt")
+
+    def test_a_name_found_nowhere_is_left_as_it_was(self):
+        self.assertEqual(an.resolve_weights("other.pt"), "other.pt")
+
+    def test_a_repo_id_is_not_rewritten(self):
+        self.assertEqual(an.beside_script("owner/name"), "owner/name")
+
+    def test_the_cuboid_model_resolves_beside_the_script(self):
+        import os
+        import sys
+        import types
+        from unittest import mock
+        opened = []
+
+        class Session:
+            def __init__(self, path, providers=None):
+                opened.append(path)
+
+            def get_inputs(self):
+                return [types.SimpleNamespace(name="image", shape=[1, 3, 576, 768]),
+                        types.SimpleNamespace(name="P2", shape=[1, 3, 4])]
+        ort = types.ModuleType("onnxruntime")
+        ort.InferenceSession = Session
+        with mock.patch.dict(sys.modules, {"onnxruntime": ort}):
+            _, h, w = an.mono3d_session(os.path.join("models", "m.onnx"))
+        self.assertEqual(opened, [os.path.join(self.tool, "models", "m.onnx")])
+        self.assertEqual((h, w), (576, 768))
+
+
+class TrackGuard(unittest.TestCase):
+    """Frame paths say whether a job is bbox or seg; a mismatch is refused."""
+
+    @staticmethod
+    def _frames(name):
+        return [{"index": 0, "name": name}]
+
+    def test_the_track_is_read_from_the_frame_path(self):
+        self.assertEqual(an.frames_track(self._frames("week1-bbox/0001.jpg")), "bbox")
+        self.assertEqual(an.frames_track(self._frames("week1-seg/0001.jpg")), "seg")
+        self.assertIsNone(an.frames_track(self._frames("frame.png")))
+        self.assertIsNone(an.frames_track([]))
+
+    def test_a_mismatch_is_refused(self):
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as e:
+                an.check_track(self._frames("week1-bbox/0001.jpg"), {"track": "seg"}, "seg", False)
+        self.assertEqual(e.exception.code, 2)
+
+    def test_force_track_really_overrides(self):
+        # The refusal told people to pass --force-track and the flag was ignored.
+        import contextlib
+        import io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            an.check_track(self._frames("week1-bbox/0001.jpg"), {"track": "seg"}, "seg", True)
+        self.assertIn("going ahead because --force-track", err.getvalue())
+
+
+class GuidedMode(unittest.TestCase):
+    """The guide asks, then runs annotate.main with the flags it built."""
+
+    LABELS = ([{"name": n, "type": "any"} for n in ("road", "car", "person", "pole")] +
+              [{"name": "lane/single white", "type": "polyline"},
+               {"name": "body", "type": "skeleton"}])
+
+    def _run(self, answers, frame="week1-seg/000001.jpg", labels=None, nframes=4,
+             cli_code=0):
+        import os
+        from unittest import mock
+        import guide
+        feed = iter(answers)
+        said, calls, envs = [], [], []
+
+        def ask(prompt):
+            try:
+                return next(feed)
+            except StopIteration:
+                raise EOFError       # what input() raises when input runs out
+
+        def cli(argv):
+            calls.append(list(argv))
+            envs.append(os.environ.get("CVAT_TOKEN"))
+            if isinstance(cli_code, BaseException):
+                raise cli_code
+            return cli_code
+        frames = [{"index": i, "name": frame, "width": 10, "height": 10} for i in range(nframes)]
+        with mock.patch.dict(os.environ, {}), \
+                mock.patch.object(guide.ck, "token_for", lambda h, u: "tok123"), \
+                mock.patch.object(guide.ck, "label_info",
+                                  lambda h, t, j: self.LABELS if labels is None else labels), \
+                mock.patch.object(guide.ck, "fetch_frames", lambda h, t, j: frames):
+            os.environ.pop("CVAT_TOKEN", None)
+            code = guide.run(cli, ask=ask, out=said.append)
+        return code, calls, "\n".join(said), envs
+
+    def test_course_server_previews_in_a_window_and_never_writes_pictures(self):
+        import guide
+        code, calls, said, envs = self._run(["2", "alice", "42", "1", "", "", "y", "n"])
+        self.assertEqual(code, 0)
+        base = ["--task", "seg", "--job", "42", "--host", guide.COURSE, "--user", "alice"]
+        self.assertEqual(calls[0], base + ["--dry-run", "--stats", "--limit", "3", "--show"])
+        self.assertNotIn("--preview", calls[0])
+        self.assertEqual(calls[1], base + ["--push", "--stats"])
+        self.assertEqual(envs, ["tok123", "tok123"])       # one login, reused
+        self.assertIn(guide.command_line(calls[1]), said)
+
+    def test_local_cvat_writes_preview_pictures_and_pushes_only_on_yes(self):
+        import guide
+        code, calls, said, _ = self._run(["1", "", "7", "1", "2", "n", ""])
+        self.assertEqual(len(calls), 1)                     # no push without a yes
+        self.assertIn("--preview", calls[0])
+        self.assertTrue(calls[0][calls[0].index("--preview") + 1].endswith("job7_seg"))
+        self.assertEqual(calls[0][calls[0].index("--limit") + 1], "2")
+        self.assertIn("Nothing was pushed", said)
+        self.assertIn("--push", said.splitlines()[-1])
+
+    def test_tasks_the_job_cannot_take_are_named_with_the_reason(self):
+        _, _, said, _ = self._run(["2", "alice", "42", "1", "", "n", "n"])
+        offered = said.split("What should the tool annotate?")[1].split("choose")[0]
+        self.assertNotIn("bbox", offered)
+        self.assertIn("seg-track and bbox is a bbox task", said)
+
+    def test_labels_without_a_type_count_as_any(self):
+        # Older CVAT versions return label records with no "type" field.
+        import guide
+        ok, _ = guide.fit("seg", {"track": "seg"}, [{"name": "road"}, {"name": "car"}], None)
+        self.assertTrue(ok)
+        ok, _ = guide.fit("pose", {"track": None}, [{"name": "person"}], None)
+        self.assertTrue(ok)
+
+    def test_a_job_no_task_fits_stops_before_running_anything(self):
+        code, calls, said, _ = self._run(["1", "", "7"], labels=[], frame="frame.png")
+        self.assertEqual((code, calls), (1, []))
+        self.assertIn("No task can write into this job's labels", said)
+
+    def test_lane_asks_for_the_class_and_bbox_defaults_to_yolo11s(self):
+        lab = [{"name": "lane/single white", "type": "polyline"}, {"name": "car", "type": "any"}]
+        # bbox-track job: bbox, pose, face, lane, ... so lane is item 4.
+        _, calls, _, _ = self._run(["1", "", "7", "4", "1", "", "n", ""],
+                                   labels=lab, frame="week1-bbox/1.jpg")
+        self.assertEqual(calls[0][:2], ["--task", "lane"])
+        self.assertIn("--lane-label", calls[0])
+        self.assertEqual(calls[0][calls[0].index("--lane-label") + 1], "lane/single white")
+        _, calls, _, _ = self._run(["1", "", "7", "1", "", "", "n", ""],
+                                   labels=lab, frame="week1-bbox/1.jpg")
+        self.assertEqual(calls[0][:2], ["--task", "bbox"])
+        self.assertEqual(calls[0][calls[0].index("--model") + 1], "yolo11s.pt")
+
+    def test_pose_points_label_defaults_to_person(self):
+        _, calls, _, _ = self._run(["1", "", "7", "2", "", "", "n", ""])
+        self.assertEqual(calls[0][:2], ["--task", "pose"])
+        self.assertEqual(calls[0][calls[0].index("--point-label") + 1], "person")
+
+    def test_a_failed_preview_stops_before_the_push_question(self):
+        code, calls, said, _ = self._run(["1", "", "7", "1", "", "n"], cli_code=SystemExit(2))
+        self.assertEqual((code, len(calls)), (2, 1))
+        self.assertIn("Nothing was written to CVAT", said)
+
+    def test_end_of_input_stops_cleanly(self):
+        code, calls, said, _ = self._run(["1"])
+        self.assertEqual((code, calls), (1, []))
+        self.assertIn("Stopped", said)
+
+    def test_offline_folder_previews_and_has_nothing_to_push(self):
+        import os
+        import shutil
+        import tempfile
+        import cv2
+        d = tempfile.mkdtemp()
+        try:
+            cv2.imwrite(os.path.join(d, "f.png"), np.zeros((12, 16, 3), np.uint8))
+            code, calls, said, _ = self._run(["3", d, "1", "", "n"])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+        self.assertEqual(code, 0)
+        self.assertEqual(calls[0][:4], ["--task", "seg", "--images", d])
+        self.assertIn("--preview", calls[0])
+        self.assertIn("offline run", said)
+        # The repeat command must be one the CLI accepts: it needs an action.
+        import argparse
+        repeat = said.splitlines()[-1].split("annotate.py ", 1)[1]
+        self.assertIn("--preview", repeat)
+        self.assertNotIn("--limit", repeat)
+        ns = argparse.Namespace(job=None, images=d, push=False, clear=False, stats="--stats" in repeat,
+                                dry_run=False, preview="--preview" in repeat, show=False)
+        self.assertEqual(an.run_problems(ns), [])
+
+    def test_the_printed_command_quotes_what_needs_it(self):
+        import guide
+        self.assertEqual(guide.command_line(["--lane-label", "lane/single white"]),
+                         'python annotate.py --lane-label "lane/single white"')
+
+    def test_every_registry_task_has_a_rule_and_no_rule_is_stale(self):
+        import guide
+        self.assertEqual(set(guide.NEEDS), set(an.load_registry()))
+
+    def test_no_arguments_and_guide_flag_both_start_the_guide(self):
+        from unittest import mock
+        import guide
+        seen = []
+        with mock.patch.object(guide, "run", lambda cli: seen.append(cli) or 0):
+            an.main([])
+            an.main(["--guide"])
+        self.assertEqual(seen, [an.main, an.main])
+
+
+class PreviewAndDataRule(unittest.TestCase):
+    """--preview writes pictures, --show only displays, and a remote host's
+    frames are never written to this machine."""
+
+    def test_preview_pictures_from_a_remote_host_are_refused(self):
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                ck.enforce_data_policy("https://cvat.edufun.ai", None, None, False,
+                                       preview="pv")
+        ck.enforce_data_policy("http://localhost:8080", None, None, False, preview="pv")
+        ck.enforce_data_policy("https://cvat.edufun.ai", None, None, True, preview="pv")
+
+    def test_main_refuses_remote_preview_pictures_before_logging_in(self):
+        import contextlib
+        import io
+        from unittest import mock
+
+        def no_login(*a, **k):
+            raise AssertionError("asked for a login before refusing")
+        with mock.patch.object(an.ck, "token_for", no_login), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            with self.assertRaises(SystemExit) as e:
+                an.main(["--task", "seg", "--job", "1", "--host", "https://cvat.edufun.ai",
+                         "--preview", "pv"])
+        self.assertEqual(e.exception.code, 2)
+        self.assertIn("--preview would write pictures", err.getvalue())
+
+    def test_preview_file_names_are_safe(self):
+        self.assertEqual(an.preview_name({"index": 3, "name": "week1-seg/a b:c.jpg"}),
+                         "003_a_b_c.png")
+
+    def test_pictures_name_shapes_with_the_job_labels(self):
+        from unittest import mock
+        import demo
+        seen = []
+        frame = {"index": 0, "load": lambda: np.zeros((10, 10, 3), np.uint8)}
+        shapes = [{"frame": 0, "label_id": 5, "score": 0.4, "points": [1, 1, 5, 5]},
+                  {"frame": 0, "label_id": 5, "points": [1, 1, 5, 5], "_name": "car #2"}]
+        with mock.patch.dict(demo.DRAW, {"rectangle": lambda img, s, n: seen.append(n)}):
+            demo.render_shapes(frame, shapes, "rectangle", names={5: "lamp"})
+        self.assertEqual(seen, ["lamp REVIEW", "car #2"])
+
+    def _main_with_one_box(self, extra):
+        import contextlib
+        import io
+        import os
+        import tempfile
+        import cv2
+        from unittest import mock
+        d = tempfile.mkdtemp()
+        imgs = os.path.join(d, "imgs")
+        os.makedirs(imgs)
+        for n in ("a.png", "b.png"):
+            cv2.imwrite(os.path.join(imgs, n), np.zeros((24, 32, 3), np.uint8))
+
+        def fake(frames, label_map, a):
+            return [ck.rectangle(label_map["car"], f["index"], 2, 2, 20, 15)
+                    for f in frames], {"car": len(frames)}
+        with mock.patch.dict(an.ADAPTERS, {"bbox": fake}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            an.main(["--task", "bbox", "--images", imgs, "--model", "yolo11n.pt",
+                     "--ensemble", "", "--dry-run"] + extra)
+        return d
+
+    def test_main_writes_one_picture_per_frame(self):
+        import os
+        import shutil
+        import tempfile
+        out = os.path.join(tempfile.mkdtemp(), "pv")
+        d = self._main_with_one_box(["--preview", out])
+        try:
+            self.assertEqual(sorted(os.listdir(out)), ["000_a.png", "001_b.png"])
+        finally:
+            shutil.rmtree(os.path.dirname(out), ignore_errors=True)
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_show_displays_without_writing_and_esc_stops(self):
+        import shutil
+        from unittest import mock
+        shown = []
+        with mock.patch.object(an.cv2, "namedWindow", lambda *a: None), \
+                mock.patch.object(an.cv2, "setWindowTitle", lambda *a: None), \
+                mock.patch.object(an.cv2, "imshow", lambda name, img: shown.append(name)), \
+                mock.patch.object(an.cv2, "waitKey", lambda ms: 27), \
+                mock.patch.object(an.cv2, "destroyAllWindows", lambda: None):
+            d = self._main_with_one_box(["--show"])
+        shutil.rmtree(d, ignore_errors=True)
+        self.assertEqual(shown, ["preview"])                # Esc after the first frame
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

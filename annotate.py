@@ -1,0 +1,2473 @@
+#!/usr/bin/env python3
+"""Pre-annotate a CVAT job, routing to whichever model suits the task.
+
+  python annotate.py --task seg   --job 1020 --user <id> --push
+  python annotate.py --task bbox  --job 318  --user <id> --push
+  python annotate.py --task pose  --job NNN  --user <id> --push
+  python annotate.py --tasks                      # what each task routes to
+
+One shared CVAT client (cvatkit.py), one small adapter per annotation type.
+Which model each task uses lives in tasks.json, so swapping a model is a data
+change rather than a code change.
+
+Nothing here is an answer. Every shape is written source=auto for a human to
+check, and accuracy has never been measured against ground truth.
+"""
+import argparse
+import json
+import math
+import os
+import sys
+import time
+
+import cv2
+import numpy as np
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Work when run from any directory, and under python -I, which drops the
+# script's own directory from sys.path.
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+import cvatkit as ck  # noqa: E402  (needs the path set above)
+
+# Cityscapes 19 eval classes, canonical order. CVAT spells two with underscores.
+CITYSCAPES19 = [
+    "road", "sidewalk", "building", "wall", "fence", "pole",
+    "traffic_light", "traffic_sign", "vegetation", "terrain", "sky",
+    "person", "rider", "car", "truck", "bus", "train", "motorcycle", "bicycle",
+]
+NAME_FIXUP = {"traffic light": "traffic_light", "traffic sign": "traffic_sign"}
+
+# BDD100K detection classes, as the bbox guideline spells them.
+BDD_DET = ["pedestrian", "rider", "car", "truck", "bus", "train",
+           "motorcycle", "bicycle", "traffic light", "traffic sign"]
+BDD_AREA = ["area/direct", "area/alternative"]
+BDD_LANE = ["lane/crosswalk", "lane/double white", "lane/double yellow", "lane/double other",
+            "lane/road curb", "lane/single white", "lane/single yellow", "lane/single other"]
+
+# COCO 17 keypoint order, what every ultralytics -pose model emits.
+COCO17 = ["nose", "left_eye", "right_eye", "left_ear", "right_ear",
+          "left_shoulder", "right_shoulder", "left_elbow", "right_elbow",
+          "left_wrist", "right_wrist", "left_hip", "right_hip",
+          "left_knee", "right_knee", "left_ankle", "right_ankle"]
+
+
+def load_registry():
+    with open(os.path.join(HERE, "tasks.json"), encoding="utf-8") as fh:
+        return json.load(fh)["tasks"]
+
+
+def fix(n):
+    return NAME_FIXUP.get(n, n)
+
+
+# Publishers whose weights we load without an extra prompt. Ultralytics ships
+# its own .pt files; the rest are verified HuggingFace organisations.
+TRUSTED_PUBLISHERS = {"ultralytics", "nvidia", "facebook", "google", "microsoft", "openmmlab"}
+
+
+def beside_script(path):
+    """A relative model path that is missing from the working folder but present
+    beside this script means the copy beside the script.
+
+    Measured 2026-11-16 (B20). Run from any other folder, a bare
+    'yolo11x-pose.pt' is not found in the working folder, and ultralytics then
+    DOWNLOADS it from GitHub into that folder (118 MB) although a copy sits
+    beside annotate.py; the cuboid model failed outright with "no such model
+    file". A file in the working folder still wins, so a team's own weights of
+    the same name are the ones used. A repo id is left alone, since no such
+    path exists beside the script.
+    """
+    if os.path.isabs(path) or os.path.exists(path):
+        return path
+    here = os.path.join(HERE, path)
+    return here if os.path.exists(here) else path
+
+
+def resolve_weights(model_id, trust=False):
+    """Turn a HuggingFace repo id into the local .pt file ultralytics needs.
+
+    YOLO() takes a filename or a path, not a repo id, so 'owner/name' has to be
+    fetched first. The weights file is not always called best.pt, so ask the
+    repo what .pt files it has rather than guessing.
+
+    A .pt is a pickle: torch.load executes code inside it. Fetching one from an
+    arbitrary account is remote code execution on whoever runs this tool, and
+    teammates will run it. So anything outside TRUSTED_PUBLISHERS needs
+    --trust-weights typed explicitly.
+    """
+    model_id = beside_script(model_id)
+    if model_id.endswith(".pt") or os.path.exists(model_id):
+        return model_id
+    if "/" not in model_id:
+        return model_id
+
+    owner = model_id.split("/", 1)[0].lower()
+    if owner not in TRUSTED_PUBLISHERS and not trust:
+        print("REFUSED: %s is not a known publisher." % model_id, file=sys.stderr)
+        print("  Its weights are a .pt pickle, and loading one runs the code inside it.",
+              file=sys.stderr)
+        print("  Trusted without asking: %s" % ", ".join(sorted(TRUSTED_PUBLISHERS)),
+              file=sys.stderr)
+        print("  Pass --trust-weights if you have checked this repo and accept that.",
+              file=sys.stderr)
+        raise SystemExit(2)
+
+    import urllib.request
+    url = "https://huggingface.co/api/models/" + model_id
+    req = urllib.request.Request(url, headers={"User-Agent": "auto-annotate"})
+    with urllib.request.urlopen(req, timeout=45) as r:
+        info = json.load(r)
+    pts = [s["rfilename"] for s in info.get("siblings", [])
+           if s["rfilename"].endswith(".pt")]
+    if not pts:
+        raise SystemExit("%s has no .pt weights file" % model_id)
+    pts.sort(key=lambda n: (n != "best.pt", n))   # prefer best.pt when present
+    from huggingface_hub import hf_hub_download
+    print("fetching %s from %s" % (pts[0], model_id), file=sys.stderr)
+    return hf_hub_download(model_id, pts[0])
+
+
+def load_semantic(model_id, dev):
+    """A verifier: returns a function image -> HxW array of Cityscapes train ids.
+
+    Used by the ensemble. Panoptic checkpoints are collapsed to semantic here on
+    purpose, because a judge only needs to answer "what class is this pixel".
+    """
+    import torch
+    if "mask2former" in model_id.lower():
+        from transformers import AutoImageProcessor, Mask2FormerForUniversalSegmentation
+        proc = AutoImageProcessor.from_pretrained(model_id)
+        m = Mask2FormerForUniversalSegmentation.from_pretrained(model_id).to(dev).eval()
+
+        def run(im):
+            W, H = im.size
+            x = proc(images=im, return_tensors="pt").to(dev)
+            with torch.no_grad():
+                out = m(**x)
+            r = proc.post_process_semantic_segmentation(out, target_sizes=[(H, W)])[0]
+            return r.cpu().numpy().astype(np.uint8)
+        return run
+
+    from transformers import SegformerForSemanticSegmentation, SegformerImageProcessor
+    proc = SegformerImageProcessor.from_pretrained(model_id)
+    m = SegformerForSemanticSegmentation.from_pretrained(model_id).to(dev).eval()
+
+    def run(im):
+        W, H = im.size
+        x = proc(images=im, return_tensors="pt").to(dev)
+        with torch.no_grad():
+            lg = m(**x).logits
+        up = torch.nn.functional.interpolate(lg, size=(H, W), mode="bilinear",
+                                             align_corners=False)
+        return up.argmax(1)[0].cpu().numpy().astype(np.uint8)
+    return run
+
+
+def judge_region(name, mask, verifier_maps):
+    """What fraction of the judges call this region's pixels the proposed class?
+
+    Returns the mean over judges. 1.0 means every judge agrees on every pixel,
+    0.0 means none of them would have called it that at all.
+    """
+    if not verifier_maps:
+        return 1.0
+    if name not in CITYSCAPES19:
+        return 1.0
+    idx = CITYSCAPES19.index(name)
+    n = int(mask.sum())
+    if n == 0:
+        return 0.0
+    return float(np.mean([float((vm[mask] == idx).sum()) / n for vm in verifier_maps]))
+
+
+def pixel_outline(pts, min_area, width=None, height=None):
+    """Turn a cv2 contour into an outline CVAT exports as the same pixels.
+
+    CVAT's "Segmentation mask" export rasterises a polygon with pycocotools
+    (datumaro 0.3's PolygonsToMasks, read inside cvat_server). pycocotools
+    treats pixel (i, j) as the square [i, i+1) x [j, j+1) and keeps it when
+    its CENTRE (i + 0.5, j + 0.5) falls inside the polygon. cv2.findContours
+    puts vertices ON the boundary pixels' indices, so every region's right
+    and bottom border pixels had their centres half a pixel outside the
+    outline and exported as nothing.
+
+    The outline that exports exactly is the edge between pixels: grow the
+    contour by 0.5 (mitred, so straight runs stay straight) and shift it by
+    +0.5. MEASURED with CVAT's own conversion code on the segtest frames:
+    labelled pixels exported wrong 3.80% -> 1.87%, border pixels left
+    unpainted 34,057 -> 14,353. A shift alone (3.49%) and CVAT's own SDK
+    convention, skimage contours without the shift (2.23%), both do worse.
+
+    It also REPAIRS self-intersecting outlines: 25 of the 162 seg polygons on
+    the fixtures were invalid, mostly contours pinched through one pixel.
+    The repair is make_valid, NOT the usual buffer(0) trick: buffer(0) drops
+    one lobe of a bow-tie outright (a test caught it keeping 38 of 50 px2).
+    Repairing can split off a sliver; pieces under min_area are dropped, as
+    whole regions under it already are. Points are clipped to the frame,
+    because a mitred corner at the image corner can poke past it.
+    """
+    from shapely import make_valid
+    from shapely.geometry import Polygon
+    poly = Polygon(np.asarray(pts, dtype=float).reshape(-1, 2))
+    if not poly.is_valid:
+        poly = make_valid(poly)
+    grown = poly.buffer(0.5, join_style=2, mitre_limit=2.0)
+    parts = list(grown.geoms) if grown.geom_type == "MultiPolygon" else [grown]
+    out = []
+    for p in parts:
+        if p.is_empty or p.area < min_area:
+            continue
+        xy = np.asarray(p.exterior.coords, dtype=float)[:-1] + 0.5
+        if width is not None:
+            xy[:, 0] = np.clip(xy[:, 0], 0.0, float(width))
+        if height is not None:
+            xy[:, 1] = np.clip(xy[:, 1], 0.0, float(height))
+        if len(xy) >= 3:
+            out.append(xy)
+    return out
+
+
+def mask_to_polygons(mask, min_area, epsilon_frac):
+    """Outer contours of a boolean mask as CVAT polygons, see pixel_outline."""
+    polys = []
+    H, W = mask.shape[:2]
+    contours, _ = cv2.findContours(mask.astype(np.uint8), cv2.RETR_EXTERNAL,
+                                   cv2.CHAIN_APPROX_SIMPLE)
+    for c in contours:
+        if cv2.contourArea(c) < min_area:
+            continue
+        approx = cv2.approxPolyDP(c, epsilon_frac * cv2.arcLength(c, True), True)
+        if len(approx) >= 3:
+            polys.extend(pixel_outline(approx.reshape(-1, 2), min_area, W, H))
+    return polys
+
+
+# --------------------------------------------------------------------------
+# adapters: each returns (list of CVAT shape dicts, per-class counts)
+# --------------------------------------------------------------------------
+
+def report_agreement(scores, rejected, threshold):
+    """Print per-class judge agreement and the least-agreed items.
+
+    Shared by the seg and bbox ensembles. The point is to RANK, not delete:
+    measured per class, car sits near 0.96 while sidewalk sits near 0.30 and both
+    are correct, so a single global cut-off removes real work.
+    """
+    if not scores:
+        return
+    print("", file=sys.stderr)
+    print("judge agreement per class (threshold %.2f)" % threshold, file=sys.stderr)
+    print("  %-16s %4s %6s %6s %6s %7s" % ("class", "n", "min", "med", "max", "dropped"),
+          file=sys.stderr)
+    for k in sorted(scores, key=lambda k: -len(scores[k])):
+        v = sorted(scores[k])
+        print("  %-16s %4d %6.2f %6.2f %6.2f %7d"
+              % (k, len(v), v[0], v[len(v) // 2], v[-1], rejected.get(k, 0)), file=sys.stderr)
+    print("  total dropped: %d" % sum(rejected.values()), file=sys.stderr)
+    flat = sorted(((val, k) for k, vs in scores.items() for val in vs))[:10]
+    if flat:
+        print("", file=sys.stderr)
+        print("least agreed, check these first in CVAT:", file=sys.stderr)
+        for val, k in flat:
+            print("  %-16s agreement %.2f" % (k, val), file=sys.stderr)
+
+
+# Which DETECTOR classes can vouch for a SEGMENTER region of each class. The
+# detector is an independent model looking at the same pixels; where it puts a
+# box of a matching class over a region, the region is confirmed.
+#
+# Person was measured first (B1, fixtures/segtest, looked at by hand): the
+# detector corroborated 0 of 7 hallucinated persons at every threshold tried,
+# including a pole that has perfect person geometry, and 7 of 12 real people
+# at confidence 0.05. The THING classes were measured next (B9, same frames,
+# all 37 car/bus/truck/train regions labelled by eye): the detector left
+# exactly 3 unconfirmed and all 3 were wrong, a street kiosk called truck, a
+# city bus called train and part of the kiosk's cart called car; it confirmed
+# every real car, distant ones included. So every class a detector can name
+# is checked by default. It only ever writes a review score.
+CORROBORATORS = {
+    "person": ("pedestrian", "person"),
+    "rider": ("rider", "pedestrian", "person"),
+    "car": ("car",),
+    "truck": ("truck",),
+    "bus": ("bus",),
+    "train": ("train",),
+    "motorcycle": ("motorcycle",),
+    "bicycle": ("bicycle",),
+}
+DEFAULT_CORROBORATE = ",".join(CORROBORATORS)
+
+# Polygon simplification, as a fraction of each contour's perimeter. MEASURED
+# with CVAT's own rasteriser on segtest (labelled pixels exported wrong /
+# vertices across 162 polygons): 0.003 2.85% / 5,933; 0.0015 1.86% / 9,616;
+# 0.001 1.66% / 11,814; 0.0007 1.30% / 13,316; 0.0004 1.17% / 15,243.
+# 0.0007 is the knee: a third less export error than the old 0.0015 for 38%
+# more vertices, and below it each extra vertex buys less. Every vertex is a
+# handle an annotator may drag, so this is a trade, and --epsilon moves it.
+DEFAULT_EPSILON = 0.0007
+
+# What goes in each CVAT shape's `score` (0..1, filterable in CVAT's Filters
+# panel). Every shape this tool pushed before carried CVAT's default of 1.0,
+# i.e. silently claimed full confidence.
+SCORE_CONFIRMED = 1.0
+SCORE_REVIEW = 0.4
+
+
+def corroboration(box, det_boxes):
+    """How well any detector box covers a region box, as containment.
+
+    The share of the SMALLER of the two boxes that their intersection covers,
+    best over all detector boxes. Containment rather than IoU because the two
+    models frame the same object differently: a mask hugs a person's outline
+    while a box includes the gaps between the legs, and IoU punishes that
+    difference even when both are plainly looking at the same person.
+
+    `box` is a region's inclusive pixel box (left, top, right, bottom), the
+    form cvatkit.mask_bbox returns; detector boxes are continuous x1 y1 x2 y2.
+    """
+    l, t, r, b = box
+    r, b = r + 1, b + 1          # inclusive pixel box -> continuous extent
+    area = float((r - l) * (b - t))
+    best = 0.0
+    for x1, y1, x2, y2 in det_boxes:
+        ix = min(x2, r) - max(x1, l)
+        iy = min(y2, b) - max(y1, t)
+        if ix <= 0 or iy <= 0:
+            continue
+        small = min(area, (x2 - x1) * (y2 - y1))
+        if small <= 0:
+            continue
+        best = max(best, ix * iy / small)
+    return best
+
+
+def csv_list(text):
+    """'person, rider' -> ['person', 'rider']; '' -> []. An argparse type."""
+    return [c.strip() for c in str(text).split(",") if c.strip()]
+
+
+def region_verdict(name, box, det_by_class, check, strict, need=0.5):
+    """Keep, flag or drop one segmenter region. Returns (verdict, score).
+
+      ("unchecked", None)          nobody checks this class
+      ("confirmed", 1.0)           a corroborating detector box covers it
+      ("drop", None)               uncorroborated, and its class is strict
+      ("review", 0.4)              uncorroborated: keep it, but say so
+
+    WHY UNCORROBORATED IS FLAGGED, NOT DELETED, BY DEFAULT. On the measured
+    fixtures 5 of 12 real people were uncorroborated too, and they are
+    indistinguishable from the 7 hallucinations by every feature tried: shape,
+    the segmenter's own score, and a second segmenter. Deleting the
+    uncorroborated would delete those real people, and a person missing from a
+    pre-annotation has to be drawn from scratch, which costs an annotator more
+    than deleting a wrong one. So the default turns a hidden error into a
+    visible, filterable one. --strict-classes trades that recall for precision
+    on purpose, for a team that prefers it.
+    """
+    if name not in check and name not in strict:
+        return "unchecked", None
+    vouch = [bx for k in CORROBORATORS.get(name, ())
+             for bx in det_by_class.get(k, ())]
+    if box is not None and corroboration(box, vouch) >= need:
+        return "confirmed", SCORE_CONFIRMED
+    if name in strict:
+        return "drop", None
+    return "review", SCORE_REVIEW
+
+
+def piece_box(points):
+    """Inclusive pixel box of a polygon traced on pixel edges (pixel_outline)."""
+    xs, ys = points[0::2], points[1::2]
+    return (int(math.floor(min(xs))), int(math.floor(min(ys))),
+            int(math.ceil(max(xs))) - 1, int(math.ceil(max(ys))) - 1)
+
+
+def piece_score(points, vouch, need=0.5):
+    """Score for one polygon piece of a region the detector CONFIRMED.
+
+    The region verdict is per region, so a segment that is right in one
+    place and wrong in another is vouched for as a whole: on segtest a bus
+    segment also held a strip of median railing and a car with the road
+    round it. In seg every piece is its own polygon, so each can be checked
+    on its own. MEASURED on 73 pieces: it flagged those two, plus one sliver
+    between a car and the bus that may well be bus, and changed nothing for
+    people. It only ever LOWERS a confirmed piece to review; a region left
+    in review stays there, and a rescued person keeps its review score.
+    """
+    if corroboration(piece_box(points), vouch) >= need:
+        return SCORE_CONFIRMED
+    return SCORE_REVIEW
+
+
+def find_orphans(person_union, det_persons, min_conf, max_cover=0.10):
+    """Detector person boxes the segmenter left with no person region.
+
+    Returns [(integer box xa, ya, xb, yb), conf]. A box counts as an orphan when
+    less than `max_cover` of it is any segmenter person. Measured on
+    fixtures/segtest at detector conf >= 0.25: exactly two orphans, and both
+    were real people when looked at -- one standing mid-road that both
+    segmenters call road, one walking beside a bus that Mask2Former merged
+    into the bus.
+    """
+    H, W = person_union.shape
+    out = []
+    for (x1, y1, x2, y2), conf in det_persons:
+        if conf < min_conf:
+            continue
+        xa, ya = max(int(round(x1)), 0), max(int(round(y1)), 0)
+        xb, yb = min(int(round(x2)), W), min(int(round(y2)), H)
+        if xb <= xa or yb <= ya:
+            continue
+        cover = person_union[ya:yb, xa:xb].sum() / float((xb - xa) * (yb - ya))
+        if cover < max_cover:
+            out.append(((xa, ya, xb, yb), conf))
+    return out
+
+
+def recover_mask(box, judge_person, min_share):
+    """A second model's person pixels inside an orphan box, or None.
+
+    REAL GEOMETRY OR NOTHING. When the second model also has no person there,
+    this returns None rather than falling back to the box: a rectangle
+    labelled person is wrong geometry in a segmentation dataset, and it slips
+    straight through if an annotator does not stop to fix it. The mid-road
+    man on the fixtures is that case; both segmenters call him road, so he is
+    reported for drawing by hand instead of being invented.
+    """
+    xa, ya, xb, yb = box
+    m = np.zeros(judge_person.shape, dtype=bool)
+    m[ya:yb, xa:xb] = judge_person[ya:yb, xa:xb]
+    share = m.sum() / float((xb - xa) * (yb - ya))
+    return m if share >= min_share else None
+
+
+def settle_rescue(mask, held, cut=None):
+    """The pixels a recovered person may actually claim.
+
+    `held` is every pixel that a person region, or an earlier rescue in the
+    same frame, already owns. Those stay where they are: a second outline
+    over them would be the duplicated instance the guideline forbids (lines
+    113 and 123), and the primary model's person geometry is the better of
+    the two. The pixels the primary model gave to some OTHER class are what a
+    rescue exists to take (the walker beside the bus was bus to Mask2Former),
+    so it takes those, and adapter_seg makes the region that held them give
+    them up.
+    """
+    out = np.asarray(mask, dtype=bool) & ~np.asarray(held, dtype=bool)
+    if cut is not None:
+        out[cut:, :] = False
+    return out
+
+
+def mask_shapes(task, label_id, frame, mask, min_area, epsilon):
+    """The shapes one region becomes: one mask, or one polygon per piece.
+
+    A MASK carries the region exactly as it is; a POLYGON approximates the
+    same boolean array with a simplified outline. What that costs, MEASURED
+    on the three seg fixtures as the pixel IoU between each true region and
+    its rasterised polygons. It is NOT about small objects, which is what an
+    earlier version of this comment claimed:
+        terrain       0.863      fill fraction 0.04
+        pole          0.899                    0.06
+        sidewalk      0.903                    0.03
+        road          0.966                    0.51
+        car           0.996                    0.60
+        traffic_light 1.000                    0.74
+        traffic_sign  1.000                    0.84
+    Traffic signs are among the smallest regions here and polygons reproduce
+    them perfectly. The predictor is the FILL FRACTION, area over
+    bounding-box area: a region that sprawls thinly across its box loses
+    most, a compact one loses nothing. A mask has no outline to simplify, so
+    it costs the same whatever the shape.
+
+    Which to use is therefore a real choice, not an upgrade. Polygons stay
+    editable by hand in CVAT; a mask is not.
+
+    An empty list means the region was too small to emit. Callers use that
+    to decide whether anything was produced, so it must stay a list.
+    """
+    if task == "segmask":
+        if int(mask.sum()) < min_area:
+            return []
+        return [ck.mask_shape(label_id, frame, mask)]
+    return [ck.polygon(label_id, frame, pts)
+            for pts in mask_to_polygons(mask, min_area, epsilon)]
+
+
+def outline_area(shape):
+    """How much of the frame a shape covers when CVAT paints it.
+
+    A polygon covers everything inside its outline, holes included, because
+    a CVAT polygon cannot have holes. A mask covers its set pixels.
+    """
+    pts = shape["points"]
+    if shape["type"] == "mask":
+        # runs alternate off/on over the crop, starting with off; the last
+        # four numbers are the crop's bounds, not runs
+        return float(sum(pts[:-4][1::2]))
+    xs, ys = pts[0::2], pts[1::2]
+    return abs(sum(xs[i - 1] * ys[i] - xs[i] * ys[i - 1]
+                   for i in range(len(xs)))) / 2.0
+
+
+def layer_by_area(shapes):
+    """Set z_order so that no shape is painted underneath a shape it sits in.
+
+    WHY. mask_to_polygons keeps outer contours only, so the road polygon also
+    covers every car standing on it. CVAT paints a frame's shapes in z_order
+    (bindings.py fill_annotations, a stable sort, so ties keep creation
+    order) and the later shape wins the pixel. With everything at z 0 the
+    road could come after the cars and export their pixels as road: measured
+    on the segtest fixtures, 9,728 car and 4,275 person pixels.
+
+    CVAT's own documentation describes the fix. It cannot cut holes in a
+    polygon, so the inner shape goes ABOVE the outer one on the z axis
+    (docs, "Cutting holes in polygons"). Ranking by outline area, largest at
+    the bottom, does that for every shape at once: a polygon lying inside
+    another always has the smaller outline, so an outer shape can never end
+    up on top of one it contains. Where two outlines only touch, the smaller
+    one wins the shared border, which is a pixel or two either way.
+
+    Values are distinct, 0 for the largest. Returns the same list.
+    """
+    order = sorted(range(len(shapes)), key=lambda i: -outline_area(shapes[i]))
+    for z, i in enumerate(order):
+        shapes[i]["z_order"] = z
+    return shapes
+
+
+def adapter_seg(frames, label_map, a):
+    from transformers import (AutoImageProcessor, Mask2FormerForUniversalSegmentation,
+                              SegformerForSemanticSegmentation, SegformerImageProcessor)
+    import torch
+
+    panoptic = "mask2former" in a.model.lower()
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    if panoptic:
+        proc = AutoImageProcessor.from_pretrained(a.model)
+        model = Mask2FormerForUniversalSegmentation.from_pretrained(a.model)
+    else:
+        proc = SegformerImageProcessor.from_pretrained(a.model)
+        model = SegformerForSemanticSegmentation.from_pretrained(a.model)
+    model.to(dev).eval()
+    id2label = model.config.id2label
+    judges = [load_semantic(m, dev) for m in a.ensemble]
+    print("device %s | %s | %d judge(s)%s"
+          % (dev, "panoptic" if panoptic else "semantic", len(judges),
+             (": " + ", ".join(a.ensemble)) if judges else ""), file=sys.stderr)
+
+    check = set(a.corroborate_classes)
+    strict = set(a.strict_classes)
+    unknown = sorted((check | strict) - set(CORROBORATORS))
+    if unknown:
+        # A class with no detector equivalent can never be confirmed, so every
+        # region of it would land in review (or be dropped in strict mode).
+        # Refusing is kinder than doing that quietly.
+        raise SystemExit("cannot corroborate %s: no detector class vouches for "
+                         "it. Corroboratable classes: %s"
+                         % (", ".join(unknown), ", ".join(sorted(CORROBORATORS))))
+    detector = None
+    if check or strict or a.recover_misses:
+        from ultralytics import YOLO
+        detector = YOLO(resolve_weights(a.corroborate_model, a.trust_weights))
+    if check or strict:
+        print("corroborating %s with %s at conf >= %.2f%s"
+              % (", ".join(sorted(check | strict)), a.corroborate_model,
+                 a.corroborate_conf,
+                 ("; STRICT for %s" % ", ".join(sorted(strict))) if strict else ""),
+              file=sys.stderr)
+    recover_judge = None
+    if a.recover_misses:
+        recover_judge = load_semantic(a.recover_model, dev)
+        print("recovering missed persons where %s outlines them (detector conf "
+              ">= %.2f)" % (a.recover_model, a.recover_conf), file=sys.stderr)
+    # One detector pass serves both jobs, at the LOWER of the two floors; each
+    # job then filters to its own. Vouching for a region and adding a new one
+    # deliberately use different thresholds, because a wrong addition is a
+    # fresh error an annotator has to find, which a wrong vouch is not.
+    det_conf = min(a.corroborate_conf, a.recover_conf)
+    verdicts = {}
+    stray = 0
+    recovered, unrecovered = [], []
+
+    shapes, totals, rejected, scores = [], {}, {}, {}
+    for f in frames:
+        W, H = f["width"], f["height"]
+        img = f["load"]()
+        inputs = proc(images=img, return_tensors="pt").to(dev)
+        with torch.no_grad():
+            out = model(**inputs)
+        regions = []
+        if panoptic:
+            res = proc.post_process_panoptic_segmentation(out, target_sizes=[(H, W)])[0]
+            seg = res["segmentation"].cpu().numpy()
+            for info in res["segments_info"]:
+                regions.append((fix(id2label[info["label_id"]]), seg == info["id"]))
+        else:
+            up = torch.nn.functional.interpolate(out.logits, size=(H, W),
+                                                 mode="bilinear", align_corners=False)
+            lab = up.argmax(dim=1)[0].cpu().numpy().astype(np.uint8)
+            for i, name in enumerate(CITYSCAPES19):
+                m = (lab == i)
+                if m.any():
+                    regions.append((name, m))
+
+        det_by_class, det_persons = {}, []
+        if detector is not None:
+            got = detector.predict(np.array(img)[:, :, ::-1],
+                                   conf=det_conf, verbose=False)[0]
+            for bb in got.boxes:
+                nm = to_bdd_name(fix(detector.names[int(bb.cls)]))
+                box = [float(v) for v in bb.xyxy[0]]
+                c = float(bb.conf)
+                if c >= a.corroborate_conf:
+                    det_by_class.setdefault(nm, []).append(box)
+                if nm in ("pedestrian", "person"):
+                    det_persons.append((box, c))
+
+        vmaps = [j(img) for j in judges]
+        cut = int(H * (1.0 - a.ignore_bottom)) if a.ignore_bottom > 0 else None
+        # RESCUES ARE SETTLED BEFORE ANY REGION IS EMITTED. A rescued person
+        # takes pixels the primary model gave to another class, so that
+        # class's region has to give them up first. Emitting the regions
+        # first left the walker's pixels under BOTH labels, bus and person,
+        # 2,206 px on the fixtures, and the guideline forbids that outright
+        # (line 56: two classes may not occupy one pixel).
+        rescued, taken = [], np.zeros((H, W), dtype=bool)
+        if (recover_judge is not None and "person" in label_map
+                and (not a.wanted or "person" in a.wanted)):
+            person_union = np.zeros((H, W), dtype=bool)
+            for nm_r, mk_r in regions:
+                if nm_r == "person":
+                    person_union |= mk_r
+            jperson = recover_judge(img) == CITYSCAPES19.index("person")
+            for box, conf in find_orphans(person_union, det_persons,
+                                          a.recover_conf):
+                mk = recover_mask(box, jperson, a.recover_min_share)
+                pieces = []
+                if mk is not None:
+                    mk = settle_rescue(mk, person_union | taken, cut)
+                    pieces = mask_shapes(a.task, label_map["person"],
+                                         f["index"], mk, a.min_area, a.epsilon)
+                if not pieces:
+                    # This also covers a mask big enough by pixel count whose
+                    # outline still fell under min_area as a polygon. That
+                    # person used to vanish without being reported.
+                    unrecovered.append((f["index"], box, conf))
+                    continue
+                taken |= mk
+                rescued.append((box, conf, pieces))
+        frame_start = len(shapes)
+        n = 0
+        for name, mask in regions:
+            if a.wanted and name not in a.wanted:
+                continue
+            if name not in label_map:
+                continue
+            if cut is not None:
+                mask = mask.copy()
+                mask[cut:, :] = False
+            if rescued:
+                # A rescued person owns these pixels now; see above.
+                mask = mask & ~taken
+                if not mask.any():
+                    continue
+            if judges:
+                agree = judge_region(name, mask, vmaps)
+                scores.setdefault(name, []).append(agree)
+                if agree < a.min_agreement:
+                    rejected[name] = rejected.get(name, 0) + 1
+                    continue
+            verdict, score = region_verdict(name, ck.mask_bbox(mask),
+                                            det_by_class, check, strict)
+            if verdict == "drop":
+                tally = verdicts.setdefault(name, {})
+                tally["drop"] = tally.get("drop", 0) + 1
+                continue
+            # One mask per region, or one polygon per piece of it; see
+            # mask_shapes for what each costs.
+            pieces = mask_shapes(a.task, label_map[name], f["index"], mask,
+                                 a.min_area, a.epsilon)
+            scored = [score] * len(pieces)
+            if verdict == "confirmed" and a.task != "segmask":
+                # Each polygon piece answers for itself; see piece_score.
+                vouch = [bx for k in CORROBORATORS.get(name, ())
+                         for bx in det_by_class.get(k, ())]
+                scored = [piece_score(sh["points"], vouch) for sh in pieces]
+                stray += sum(1 for s in scored if s == SCORE_REVIEW)
+            for sh, sc in zip(pieces, scored):
+                if sc is not None:
+                    sh["score"] = sc
+                shapes.append(sh)
+                totals[name] = totals.get(name, 0) + 1
+                n += 1
+            # Tallied only for regions that actually produced a shape, so the
+            # numbers printed are the numbers an annotator finds in CVAT. The
+            # first version counted at verdict time and over-reported review
+            # by one, a region that was then dropped as too small.
+            if verdict != "unchecked" and pieces:
+                tally = verdicts.setdefault(name, {})
+                tally[verdict] = tally.get(verdict, 0) + 1
+        for box, conf, pieces in rescued:
+            for sh in pieces:
+                # A recovery is new geometry from the second model, never the
+                # primary one, so it always starts in review.
+                sh["score"] = SCORE_REVIEW
+                shapes.append(sh)
+                totals["person"] = totals.get("person", 0) + 1
+                n += 1
+            recovered.append((f["index"], box, conf))
+        # Draw order, so the export paints cars over the road they stand on
+        # rather than the road over the cars. See layer_by_area.
+        layer_by_area(shapes[frame_start:])
+        print("  frame %3d  %-28s %3d %s"
+              % (f["index"], f["name"][-28:], n,
+                 "masks" if a.task == "segmask" else "polygons"),
+              file=sys.stderr)
+    if recover_judge is not None:
+        print("  missed persons: %d recovered from %s (score %.1f), %d left to "
+              "draw by hand" % (len(recovered), a.recover_model, SCORE_REVIEW,
+                                len(unrecovered)), file=sys.stderr)
+        for fi, (xa, ya, xb, yb), c in unrecovered:
+            print("    frame %d: the detector sees a person at (%d,%d)-(%d,%d), "
+                  "conf %.2f, that no segmenter outlined" % (fi, xa, ya, xb, yb, c),
+                  file=sys.stderr)
+    for name in sorted(verdicts):
+        v = verdicts[name]
+        print("  %s: %d confirmed by the detector, %d left for review "
+              "(score %.1f), %d dropped as unconfirmed"
+              % (name, v.get("confirmed", 0), v.get("review", 0),
+                 SCORE_REVIEW, v.get("drop", 0)), file=sys.stderr)
+    if stray:
+        print("  %d piece(s) of confirmed regions left for review: no detector "
+              "box holds them" % stray, file=sys.stderr)
+    if stray or any(v.get("review") for v in verdicts.values()):
+        print("  in CVAT, Filters -> Score < 0.5 shows exactly the regions "
+              "to review", file=sys.stderr)
+    if judges:
+        tot_rej = sum(rejected.values())
+        print("", file=sys.stderr)
+        print("judge agreement per class (threshold %.2f)" % a.min_agreement, file=sys.stderr)
+        print("  %-14s %4s %6s %6s %6s %7s" % ("class", "n", "min", "med", "max", "dropped"),
+              file=sys.stderr)
+        for k in sorted(scores, key=lambda k: -len(scores[k])):
+            v = sorted(scores[k])
+            print("  %-14s %4d %6.2f %6.2f %6.2f %7d"
+                  % (k, len(v), v[0], v[len(v) // 2], v[-1], rejected.get(k, 0)),
+                  file=sys.stderr)
+        print("  total dropped: %d" % tot_rej, file=sys.stderr)
+        flat = sorted(((v, k) for k, vs in scores.items() for v in vs))[:10]
+        if flat:
+            print("", file=sys.stderr)
+            print("least agreed regions, check these first in CVAT:", file=sys.stderr)
+            for v, k in flat:
+                print("  %-14s agreement %.2f" % (k, v), file=sys.stderr)
+    return shapes, totals
+
+
+# COCO class names a judge emits, mapped onto the BDD names the job uses, so a
+# COCO-trained judge can vote on a BDD-trained model's boxes.
+COCO_TO_BDD = {"person": "pedestrian", "stop sign": "traffic sign"}
+
+
+def to_bdd_name(n):
+    return COCO_TO_BDD.get(n, n)
+
+
+def iou(a, b):
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    ua = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
+    return inter / ua if ua > 0 else 0.0
+
+
+def judge_box(name, box, judge_boxes, thr):
+    """Fraction of judges holding a box of the same class overlapping by >= thr."""
+    if not judge_boxes:
+        return 1.0
+    hits = 0
+    for jb in judge_boxes:
+        if any(n == name and iou(box, xy) >= thr for n, xy in jb):
+            hits += 1
+    return hits / float(len(judge_boxes))
+
+
+def box_score(agree):
+    """CVAT score for a box from its judge agreement.
+
+    Confirmed when at least half the judges hold the same box, review
+    otherwise. MEASURED on segtest with yolo11n proposing and yolo11s judging:
+    of 40 boxes the judge left 4 unconfirmed, and all 4 needed an annotator:
+    an SUV called bus, the roof of a bus called car, a "bus" spanning an empty
+    median, and a real pedestrian boxed from the head to the waist only. The
+    detector's own confidence could not have found them; three of the four
+    sat between 0.62 and 0.67.
+    """
+    return SCORE_CONFIRMED if agree >= 0.5 else SCORE_REVIEW
+
+
+def adapter_bbox(frames, label_map, a):
+    from ultralytics import YOLO
+    model = YOLO(resolve_weights(a.model, a.trust_weights))
+    names = model.names
+    judges = [YOLO(resolve_weights(m, a.trust_weights)) for m in a.ensemble]
+    if judges:
+        print("%d judge detector(s): %s" % (len(judges), ", ".join(a.ensemble)), file=sys.stderr)
+    else:
+        print("no judge detector, so boxes carry no review score; "
+              "--ensemble yolo11s.pt adds one", file=sys.stderr)
+    # Only a class every judge can NAME gets a verdict. A box whose class the
+    # judges have no word for (rider, say, under a COCO judge) could never be
+    # confirmed, so it would land in review whatever the box was like, and
+    # under --min-agreement it would be deleted for the same non-reason.
+    vocab = (set.intersection(*[{to_bdd_name(fix(n)) for n in j.names.values()}
+                                for j in judges]) if judges else set())
+    unmapped = sorted({fix(n) for n in names.values()} - set(label_map))
+    if unmapped:
+        print("note: this job has no label for %s - those detections are dropped"
+              % ", ".join(unmapped), file=sys.stderr)
+    shapes, totals, rejected, scores = [], {}, {}, {}
+    verdicts = {"confirmed": 0, "review": 0, "unchecked": 0}
+    for f in frames:
+        img = np.array(f["load"]())[:, :, ::-1]          # PIL RGB -> cv2 BGR
+        res = model.predict(img, conf=a.conf, verbose=False)[0]
+        judge_boxes = []
+        for j in judges:
+            jr = j.predict(img, conf=a.conf, verbose=False)[0]
+            judge_boxes.append([(to_bdd_name(fix(j.names[int(b.cls)])),
+                                 [float(v) for v in b.xyxy[0]]) for b in jr.boxes])
+        n = 0
+        for b in res.boxes:
+            name = to_bdd_name(fix(names[int(b.cls)]))
+            if a.wanted and name not in a.wanted:
+                continue
+            if name not in label_map:
+                continue
+            x1, y1, x2, y2 = [float(v) for v in b.xyxy[0]]
+            score = None
+            if judges and name in vocab:
+                agree = judge_box(name, [x1, y1, x2, y2], judge_boxes, a.iou_match)
+                scores.setdefault(name, []).append(agree)
+                if agree < a.min_agreement:
+                    rejected[name] = rejected.get(name, 0) + 1
+                    continue
+                score = box_score(agree)
+            sh = ck.rectangle(label_map[name], f["index"], x1, y1, x2, y2)
+            if score is not None:
+                sh["score"] = score
+                verdicts["confirmed" if score == SCORE_CONFIRMED else "review"] += 1
+            elif judges:
+                verdicts["unchecked"] += 1
+            shapes.append(sh)
+            totals[name] = totals.get(name, 0) + 1
+            n += 1
+        print("  frame %3d  %-28s %3d boxes" % (f["index"], f["name"][-28:], n),
+              file=sys.stderr)
+    if judges:
+        report_agreement(scores, rejected, a.min_agreement)
+        print("  boxes: %d confirmed by a judge, %d left for review (score %.1f), "
+              "%d of a class no judge can name"
+              % (verdicts["confirmed"], verdicts["review"], SCORE_REVIEW,
+                 verdicts["unchecked"]), file=sys.stderr)
+        if verdicts["review"]:
+            print("  in CVAT, Filters -> Score < 0.5 shows exactly the boxes "
+                  "to review", file=sys.stderr)
+    return shapes, totals
+
+
+def judge_skeleton(pts, judge_sets, tol_frac):
+    """How closely do the judges place the same person's joints?
+
+    For each judge, find its nearest skeleton (smallest mean joint distance) and
+    measure that distance against the subject's own bounding-box diagonal, so the
+    score does not depend on how big the person is in frame. 1.0 means the judges
+    put every joint essentially where the primary did; 0.0 means they disagree by
+    more than tol_frac of the person's size, or found nobody there at all.
+    """
+    if not judge_sets:
+        return 1.0
+    arr = np.asarray(pts, dtype=np.float32)
+    w = float(arr[:, 0].max() - arr[:, 0].min())
+    h = float(arr[:, 1].max() - arr[:, 1].min())
+    diag = max((w * w + h * h) ** 0.5, 1.0)
+    tol = tol_frac * diag
+    out = []
+    for js in judge_sets:
+        best = None
+        for other in js:
+            o = np.asarray(other, dtype=np.float32)
+            if o.shape != arr.shape:
+                continue
+            d = float(np.mean(np.linalg.norm(o - arr, axis=1)))
+            if best is None or d < best:
+                best = d
+        out.append(0.0 if best is None else max(0.0, 1.0 - best / tol))
+    return float(np.mean(out))
+
+
+# Fewest joints seen for a figure to be kept, shared by pose and skeleton.
+# B18, 2026-11-16: 5 was checked on 140 COCO photos it was never tuned on.
+# It dropped 13 figures; the 6 with 0-2 joints were slivers at the frame edge
+# and a pair of arms, but all 7 with 3-4 joints were real partial people,
+# among them a man seen from behind (box 0.94; eye, ear and shoulder in the
+# right place), legs below a curtain and a person at the frame edge. At 3 the
+# fixtures change nothing: their only small figures are the raised fist (1
+# joint) and the sliver leaving panseq (0), and both are still dropped.
+DEFAULT_MIN_JOINTS = 3
+
+
+def joints_seen(person_xy, person_conf, kp_conf):
+    """Which of one person's joints did the pose model actually see?
+
+    CONFIDENCE IS THE ONLY SIGNAL. For a joint it cannot see, the model still
+    writes a plausible coordinate with a low score, never (0, 0): the knees
+    of a waist-up portrait come back ON the jacket. First measured on
+    yolo11n-pose (out-of-frame knees and ankles 0.000 to 0.022, real joints
+    0.75 to 0.999). Re-measured on yolo11x-pose, the default, over every
+    fixture with people and labelled by eye (B15, 2026-11-16): joints that are
+    not in the picture (knees below the frame, the face of someone walking
+    away, an 8 px sliver at the frame edge) scored 0.00 to 0.39, and hidden
+    joints a person can still place (hips under a jacket, an ear under hair)
+    0.41 to 0.98. 0.5 is the precision side of that narrow gap: it removes
+    every invented joint found, and with them two hidden hips at 0.41 and
+    0.48. The (0, 0) test is defensive, for models that do emit zeros; it
+    fired on none of these fixtures.
+
+    Shared by pose and skeleton so the two tasks never disagree about which
+    joints a person has.
+    """
+    seen = []
+    for j in range(len(person_xy)):
+        x, y = float(person_xy[j][0]), float(person_xy[j][1])
+        c = float(person_conf[j]) if person_conf is not None else 1.0
+        seen.append(not (c < kp_conf or (x == 0.0 and y == 0.0)))
+    return seen
+
+
+def adapter_pose(frames, label_map, a):
+    from ultralytics import YOLO
+    model = YOLO(resolve_weights(a.model, a.trust_weights))
+    judges = [YOLO(resolve_weights(m, a.trust_weights)) for m in a.ensemble]
+    if judges:
+        print("%d judge model(s): %s" % (len(judges), ", ".join(a.ensemble)), file=sys.stderr)
+    # One CVAT 'points' shape per detected person, carrying the joints the
+    # model saw, in COCO order. A points shape has no per-point visibility,
+    # so a hidden joint can only be left out or invented, and B15 measured
+    # what inventing costs: 84 of 323 points on the fixtures marked joints
+    # that are not in the picture, every one of which an annotator would
+    # have to find and delete. Leaving them out means a point's place in the
+    # list no longer names its joint; `skeleton` keeps every joint by name and
+    # marks the hidden ones outside, so use it when that matters.
+    target = a.point_label or "person"
+    if target not in label_map:
+        raise SystemExit(
+            "this job has no label called %r. Labels here: %s\n"
+            "Pass --point-label to pick the one that holds the keypoints."
+            % (target, ", ".join(sorted(label_map))))
+    shapes, totals, rejected, scores = [], {}, {}, {}
+    dropped = hidden = 0
+    for f in frames:
+        img = np.array(f["load"]())[:, :, ::-1]
+        res = model.predict(img, conf=a.conf, verbose=False)[0]
+        judge_sets = []
+        for j in judges:
+            jr = j.predict(img, conf=a.conf, verbose=False)[0]
+            judge_sets.append([[(float(x), float(y)) for x, y in kp]
+                               for kp in (jr.keypoints.xy if jr.keypoints is not None else [])])
+        n = 0
+        kp = res.keypoints
+        if kp is not None and kp.xy is not None:
+            confs = kp.conf
+            for i, person in enumerate(kp.xy):
+                pts = [(float(x), float(y)) for x, y in person]
+                if not pts:
+                    continue
+                seen = joints_seen(person, confs[i] if confs is not None else None,
+                                   a.kp_conf)
+                # At least one point, whatever --min-joints says: CVAT has no
+                # use for a points shape with nothing in it.
+                if sum(seen) < max(a.min_joints, 1):
+                    dropped += 1
+                    continue
+                if judges:
+                    # Judged on all 17: judge_skeleton pairs joints by position.
+                    agree = judge_skeleton(pts, judge_sets, a.kp_tol)
+                    scores.setdefault(target, []).append(agree)
+                    if agree < a.min_agreement:
+                        rejected[target] = rejected.get(target, 0) + 1
+                        continue
+                kept = [p for p, s in zip(pts, seen) if s]
+                hidden += len(pts) - len(kept)
+                shapes.append(ck.points(label_map[target], f["index"], kept))
+                totals[target] = totals.get(target, 0) + 1
+                n += 1
+        print("  frame %3d  %-28s %3d skeletons" % (f["index"], f["name"][-28:], n),
+              file=sys.stderr)
+    if dropped:
+        print("  %d figure(s) had fewer than %d joints the model could see and were dropped"
+              % (dropped, a.min_joints), file=sys.stderr)
+    if shapes:
+        print("  %d hidden joint(s) left out of %d figure(s), scored below --kp-conf %.2f"
+              % (hidden, len(shapes), a.kp_conf), file=sys.stderr)
+    if judges:
+        report_agreement(scores, rejected, a.min_agreement)
+    return shapes, totals
+
+
+
+
+# --------------------------------------------------------------------------
+
+# MediaPipe task bundles, fetched on demand from Google's official model store.
+MEDIAPIPE_MODELS = {
+    "face": ("face_landmarker.task",
+             "https://storage.googleapis.com/mediapipe-models/face_landmarker/"
+             "face_landmarker/float16/1/face_landmarker.task"),
+    "hand": ("hand_landmarker.task",
+             "https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+             "hand_landmarker/float16/1/hand_landmarker.task"),
+    "body": ("pose_landmarker_heavy.task",
+             "https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+             "pose_landmarker_heavy/float16/1/pose_landmarker_heavy.task"),
+}
+
+
+def ensure_mediapipe_model(kind):
+    """Download the .task bundle once into models/ beside this script."""
+    import urllib.request
+    fname, url = MEDIAPIPE_MODELS[kind]
+    d = os.path.join(HERE, "models")
+    os.makedirs(d, exist_ok=True)
+    dest = os.path.join(d, fname)
+    if not os.path.exists(dest):
+        print("fetching %s from storage.googleapis.com" % fname, file=sys.stderr)
+        urllib.request.urlretrieve(url, dest)
+    return dest
+
+
+LITERT_MODELS = {
+    "twinlite": ("twinlite.tflite",
+                 "https://huggingface.co/litert-community/TwinLiteNet-LiteRT/"
+                 "resolve/main/twinlite.tflite"),
+}
+
+
+def ensure_litert_model(kind):
+    """Fetch a .tflite once into models/. A flatbuffer, so loading runs no code."""
+    import urllib.request
+    fname, url = LITERT_MODELS[kind]
+    d = os.path.join(HERE, "models")
+    os.makedirs(d, exist_ok=True)
+    dest = os.path.join(d, fname)
+    if not os.path.exists(dest):
+        print("fetching %s" % fname, file=sys.stderr)
+        urllib.request.urlretrieve(url, dest)
+    return dest
+
+
+def adapter_drivable(frames, label_map, a):
+    """Drivable area from TwinLiteNet, split into direct and alternative.
+
+    The network emits a BINARY drivable mask. BDD100K wants two classes, so the
+    split here is a heuristic, not a prediction: the connected region touching the
+    bottom centre of the frame is where the ego vehicle already is, hence
+    area/direct; any separate region is area/alternative. Where the two areas
+    physically touch they form one component and everything is called direct.
+    That case is reported so it is visible rather than silent.
+    """
+    from ai_edge_litert.interpreter import Interpreter
+    it = Interpreter(model_path=ensure_litert_model("twinlite"))
+    it.allocate_tensors()
+    inp = it.get_input_details()[0]
+    outs = it.get_output_details()
+    need = ["area/direct", "area/alternative"]
+    missing = [n for n in need if n not in label_map]
+    if missing:
+        raise SystemExit("this job has no label(s) %s. Labels here: %s"
+                         % (", ".join(missing), ", ".join(sorted(label_map))))
+
+    shapes, totals = [], {}
+    single_component = 0
+    for f in frames:
+        W, H = f["width"], f["height"]
+        img = np.array(f["load"]())
+        x = cv2.resize(img, (640, 360)).astype(np.float32) / 255.0
+        x = np.transpose(x, (2, 0, 1))[None, ...]
+        it.set_tensor(inp["index"], x)
+        it.invoke()
+        da = it.get_tensor(outs[0]["index"])[0]
+        mask_small = da.argmax(0).astype(np.uint8)
+        mask = cv2.resize(mask_small, (W, H), interpolation=cv2.INTER_NEAREST)
+
+        n_cc, cc = cv2.connectedComponents(mask)
+        # n_cc counts the background, so n_cc == 2 is exactly one real region.
+        # n_cc == 1 means nothing drivable was found at all, which must not be
+        # reported as "everything was called direct" - nothing was emitted.
+        if n_cc == 2:
+            single_component += 1
+        # The ego lane is the drivable region nearest the camera in the centre of
+        # the frame. Sampling the very bottom pixel does not work: on a dashcam
+        # the bottom of every frame is dashboard or bonnet, never road. So scan
+        # upward through the centre columns and take the first region found.
+        #
+        # Only regions large enough to actually be emitted may win that scan.
+        # Without this the lowest speck wins on position alone and is then
+        # discarded by min_area, so the frame ends up with no area/direct at all
+        # while the real carriageway is labelled alternative. Measured on a clean
+        # dashcam frame: a 132-pixel reflection on the bonnet beat the 44,348-pixel
+        # lane ahead, and all three real regions came back alternative.
+        sizes = np.bincount(cc.ravel(), minlength=n_cc)
+        big_enough = sizes >= a.min_area
+        big_enough[0] = False                      # component 0 is the background
+        centre = cc[:, int(W * 0.35):int(W * 0.65)]
+        ego = -1
+        for row in range(H - 1, -1, -1):
+            vals = centre[row]
+            vals = vals[big_enough[vals]]
+            if vals.size:
+                ego = int(np.bincount(vals).argmax())
+                break
+        if ego < 0 and big_enough.any():
+            # Nothing drivable in the centre columns, so the ego lane cannot be
+            # identified. Say so instead of silently calling everything alternative.
+            print("  NOTE: no drivable region in the centre columns of frame %d; "
+                  "nothing labelled area/direct there." % f["index"], file=sys.stderr)
+
+        n = 0
+        for comp in range(1, n_cc):
+            name = "area/direct" if comp == ego else "area/alternative"
+            if a.wanted and name not in a.wanted:
+                continue
+            for pts in mask_to_polygons(cc == comp, a.min_area, a.epsilon):
+                shapes.append(ck.polygon(label_map[name], f["index"], pts))
+                totals[name] = totals.get(name, 0) + 1
+                n += 1
+        print("  frame %3d  %-28s %3d areas (%d region(s))"
+              % (f["index"], f["name"][-28:], n, max(n_cc - 1, 0)), file=sys.stderr)
+
+    if single_component:
+        print("", file=sys.stderr)
+        print("NOTE: %d of %d frames had one drivable region only, so everything there was "
+              "called area/direct." % (single_component, len(frames)), file=sys.stderr)
+        print("      direct vs alternative is a heuristic here, not a model output. Check it.",
+              file=sys.stderr)
+    return shapes, totals
+
+
+# HandLandmarkerOptions' own default for detection, presence and tracking
+# confidence, read from the installed mediapipe. A hand pass at this level is
+# exactly what the hand task ran before B16.
+MEDIAPIPE_DEFAULT_CONF = 0.5
+
+# B16, measured 2026-11-16. Hands found per setting, every one looked at:
+#   fixtures (5 visible hands): 0.5 finds 2, 0.4 finds 3, 0.3 and 0.2 find 4,
+#     all with their 21 landmarks on the right fingers, and no setting down to
+#     0.2 found a hand in the 28 frames without one. The fifth, a hand half
+#     under a folded arm, is found at no setting.
+#   keypoint lab, 140 COCO person photos: 0.5 emits 52 hands, 51 right (one
+#     foot); 0.3 emits 72. Of its 20 extra, 2 duplicate a hand 0.5 already has
+#     (box IoU 0.64 and 0.53, the only overlapping pairs; real neighbouring
+#     hands overlapped at 0.00), and of the other 18, 16 are right, 1 has its
+#     landmarks collapsed into a line and 1 is a face. 0.2 adds 36, only 26
+#     right.
+# So the 0.5 pass stays exactly as it was, and a pass at this setting may only
+# ADD a hand nothing already overlaps, scored for review.
+DEFAULT_HAND_CONF = 0.3
+
+
+def _mp_landmarker(kind, limit, min_conf=None):
+    import mediapipe as mp
+    from mediapipe.tasks import python as mp_python
+    from mediapipe.tasks.python import vision
+    base = mp_python.BaseOptions(model_asset_path=ensure_mediapipe_model(kind))
+    if kind == "face":
+        opts = vision.FaceLandmarkerOptions(base_options=base, num_faces=limit)
+        return mp, vision.FaceLandmarker.create_from_options(opts)
+    if kind == "hand":
+        kw = {}
+        if min_conf is not None:
+            kw = dict(min_hand_detection_confidence=min_conf,
+                      min_hand_presence_confidence=min_conf)
+        opts = vision.HandLandmarkerOptions(base_options=base, num_hands=limit, **kw)
+        return mp, vision.HandLandmarker.create_from_options(opts)
+    opts = vision.PoseLandmarkerOptions(base_options=base, num_poses=limit)
+    return mp, vision.PoseLandmarker.create_from_options(opts)
+
+
+def _mp_adapter(kind, frames, label_map, a, default_label, attr):
+    """Shared body for the mediapipe landmark adapters.
+
+    MediaPipe returns coordinates normalised to 0..1, so they are scaled by the
+    frame size here. One CVAT 'points' shape is emitted per detected subject,
+    carrying every landmark that model produces.
+
+    Hands get a second, more permissive pass (--hand-conf, see
+    DEFAULT_HAND_CONF for the measurement). It can only add a hand that no
+    hand already kept overlaps (landmark-box IoU 0.5), and what it adds is
+    scored SCORE_REVIEW, so the hands MediaPipe's default finds come out
+    exactly as before and the extra ones sort to the top of the review queue.
+    """
+    mp, det = _mp_landmarker(kind, a.max_subjects)
+    extra = None
+    if kind == "hand" and a.hand_conf < MEDIAPIPE_DEFAULT_CONF:
+        extra = _mp_landmarker(kind, a.max_subjects, a.hand_conf)[1]
+    target = a.point_label or default_label
+    if target not in label_map:
+        raise SystemExit(
+            "this job has no label called %r. Labels here: %s. "
+            "Pass --point-label to choose one."
+            % (target, ", ".join(sorted(label_map))))
+    shapes, totals = [], {}
+    n_pts_seen = set()
+    added = 0
+    for f in frames:
+        arr = np.array(f["load"]())
+        image = mp.Image(image_format=mp.ImageFormat.SRGB, data=arr)
+        res = det.detect(image)
+        groups = getattr(res, attr, None) or []
+        W, H = f["width"], f["height"]
+        kept, n = [], 0
+        for g in groups:
+            pts = [(lm.x * W, lm.y * H) for lm in g]
+            if not pts:
+                continue
+            n_pts_seen.add(len(pts))
+            kept.append(landmark_box(pts))
+            shapes.append(ck.points(label_map[target], f["index"], pts))
+            totals[target] = totals.get(target, 0) + 1
+            n += 1
+        if extra is not None:
+            for g in getattr(extra.detect(image), attr, None) or []:
+                pts = [(lm.x * W, lm.y * H) for lm in g]
+                if not pts:
+                    continue
+                box = landmark_box(pts)
+                if any(iou(box, k) >= 0.5 for k in kept):
+                    continue            # a hand already kept, found again
+                kept.append(box)
+                n_pts_seen.add(len(pts))
+                sh = ck.points(label_map[target], f["index"], pts)
+                sh["score"] = SCORE_REVIEW
+                shapes.append(sh)
+                totals[target] = totals.get(target, 0) + 1
+                added += 1
+                n += 1
+        print("  frame %3d  %-28s %3d %s" % (f["index"], f["name"][-28:], n, kind),
+              file=sys.stderr)
+    if extra is not None:
+        print("  %d hand(s) found only below MediaPipe's default %.1f (--hand-conf %.2f), "
+              "scored %.1f for review" % (added, MEDIAPIPE_DEFAULT_CONF, a.hand_conf,
+                                          SCORE_REVIEW), file=sys.stderr)
+    if n_pts_seen:
+        print("landmarks per subject: %s" % sorted(n_pts_seen), file=sys.stderr)
+    return shapes, totals
+
+
+def landmark_box(pts):
+    """The axis-aligned box around a set of landmarks, as (x1, y1, x2, y2)."""
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def adapter_face(frames, label_map, a):
+    return _mp_adapter("face", frames, label_map, a, "face", "face_landmarks")
+
+
+def adapter_hand(frames, label_map, a):
+    return _mp_adapter("hand", frames, label_map, a, "hand", "hand_landmarks")
+
+
+
+
+# A job's frame paths say which track it belongs to: week1-bbox/... or week1-seg/...
+TRACK_HINTS = {"bbox": "bbox", "seg": "seg"}
+
+
+def frames_track(frames):
+    """Which track a job belongs to, read from its frame paths, or None.
+
+    Shared by check_track (which refuses a mismatch) and the guided mode
+    (which only offers the tasks that match), so the two cannot disagree.
+    """
+    if not frames:
+        return None
+    folder = str(frames[0]["name"]).lower()
+    for hint, track in TRACK_HINTS.items():
+        if hint in folder:
+            return track
+    return None
+
+
+def check_track(frames, spec, task_name, force):
+    """Refuse to push one track's classes into the other track's job.
+
+    Task 94 carries all 32 labels because both guidelines' taxonomies were loaded
+    into it, so nothing in CVAT stops segmentation classes landing in the bbox
+    job. That is exactly the defect already in job 318: 101 shapes using labels
+    the bbox guideline does not allow. The frame folder names tell us the track,
+    so check it rather than trusting the label set.
+    """
+    want = spec.get("track")
+    if not want or not frames:
+        return
+    found = frames_track(frames)
+    if found is None or found == want:
+        return
+    if force:
+        # The refusal below has always told people to pass --force-track, and
+        # until 2026-11-16 the flag reached this function and was never read.
+        print("WARNING: task %r belongs to the %r track and this job's frames are "
+              "%r; going ahead because --force-track was given"
+              % (task_name, want, found), file=sys.stderr)
+        return
+    print("REFUSED: task %r belongs to the %r track, but this job's frames are %r"
+          % (task_name, want, found), file=sys.stderr)
+    print("  frame path: %s" % frames[0]["name"], file=sys.stderr)
+    print("  Pushing one track's classes into the other job is how job 318 ended up",
+          file=sys.stderr)
+    print("  with 101 out-of-taxonomy shapes. Pass --force-track if you are certain.",
+          file=sys.stderr)
+    raise SystemExit(2)
+
+
+def mask_to_polylines(mask, min_pixels, step, epsilon_frac):
+    """Turn a thin mask into ordered centre-line point lists.
+
+    A lane line is long and thin, so tracing its contour would run up one side
+    and back down the other. Instead each connected blob is scanned along its
+    dominant axis and the mean of the perpendicular coordinate is taken, which
+    gives the centre line. Mostly-vertical blobs are scanned by row, mostly
+    horizontal ones (stop lines, crosswalks) by column.
+    """
+    out = []
+    n_cc, cc = cv2.connectedComponents(mask.astype(np.uint8))
+    for c in range(1, n_cc):
+        ys, xs = np.nonzero(cc == c)
+        if ys.size < min_pixels:
+            continue
+        h = int(ys.max() - ys.min())
+        w = int(xs.max() - xs.min())
+        pts = []
+        if h >= w:
+            for y in range(int(ys.min()), int(ys.max()) + 1, step):
+                sel = xs[(ys >= y) & (ys < y + step)]
+                if sel.size:
+                    pts.append((float(sel.mean()), float(y) + step / 2.0))
+        else:
+            for x in range(int(xs.min()), int(xs.max()) + 1, step):
+                sel = ys[(xs >= x) & (xs < x + step)]
+                if sel.size:
+                    pts.append((float(x) + step / 2.0, float(sel.mean())))
+        if len(pts) < 2:
+            continue
+        arr = np.array(pts, dtype=np.float32).reshape(-1, 1, 2)
+        peri = cv2.arcLength(arr, False)
+        approx = cv2.approxPolyDP(arr, epsilon_frac * peri, False).reshape(-1, 2)
+        if len(approx) >= 2:
+            out.append(approx)
+    return out
+
+
+def adapter_lane(frames, label_map, a):
+    """Lane markings from TwinLiteNet's second head, as polylines.
+
+    The network says WHERE a lane marking is, never WHICH of the eight BDD
+    categories it is. Nothing in any detector distinguishes single white from
+    double yellow from road curb. So the class is required on the command line
+    and every polyline gets it; a human still reclassifies each one.
+    """
+    from ai_edge_litert.interpreter import Interpreter
+    choices = sorted(n for n in label_map if n.startswith("lane/"))
+    target = a.lane_label
+    if not target:
+        raise SystemExit(
+            "lane needs --lane-label: a detector cannot tell the 8 categories apart. "
+            "This job offers: " + ", ".join(choices))
+    if target not in label_map:
+        raise SystemExit("no label %r in this job. Available: %s" % (target, ", ".join(choices)))
+
+    it = Interpreter(model_path=ensure_litert_model("twinlite"))
+    it.allocate_tensors()
+    inp = it.get_input_details()[0]
+    outs = it.get_output_details()
+    shapes, totals = [], {}
+    for f in frames:
+        W, H = f["width"], f["height"]
+        img = np.array(f["load"]())
+        x = cv2.resize(img, (640, 360)).astype(np.float32) / 255.0
+        it.set_tensor(inp["index"], np.transpose(x, (2, 0, 1))[None, ...])
+        it.invoke()
+        ll = it.get_tensor(outs[1]["index"])[0].argmax(0).astype(np.uint8)
+        mask = cv2.resize(ll, (W, H), interpolation=cv2.INTER_NEAREST)
+        n = 0
+        for pts in mask_to_polylines(mask, a.min_lane_pixels, a.lane_step, a.epsilon):
+            shapes.append(ck.polyline(label_map[target], f["index"], pts))
+            totals[target] = totals.get(target, 0) + 1
+            n += 1
+        print("  frame %3d  %-28s %3d polylines" % (f["index"], f["name"][-28:], n),
+              file=sys.stderr)
+    if shapes:
+        print("", file=sys.stderr)
+        print("ALL %d polylines were labelled %s. The model cannot tell the categories "
+              "apart; reclassify them in CVAT." % (len(shapes), target), file=sys.stderr)
+    return shapes, totals
+
+
+def print_registry(reg):
+    print("%-9s %-10s %-12s %s" % ("task", "shape", "status", "model"))
+    print("-" * 78)
+    for name, t in reg.items():
+        print("%-9s %-10s %-12s %s" % (name, t["shape"], t["status"],
+                                       t["default_model"] or "(none found)"))
+    print()
+    for name, t in reg.items():
+        print("%s - %s" % (name, t["label"]))
+        print("   %s" % t["why"])
+        if t.get("caveat"):
+            print("   CAVEAT: %s" % t["caveat"])
+    return 0
+
+
+# --------------------------------------------------------------------------
+# cuboid: monocular 3D detection, projected to an 8-corner CVAT image cuboid
+# --------------------------------------------------------------------------
+
+# MONO3D_NAMES, verbatim from the model repo utils/constants.py. These are
+# nuScenes class names, so only six of the ten have a BDD equivalent.
+MONO3D_NAMES = ["car", "truck", "bus", "trailer", "construction_vehicle",
+                "pedestrian", "motorcycle", "bicycle", "traffic_cone", "barrier"]
+
+MONO3D_TO_BDD = {"car": "car", "truck": "truck", "bus": "bus",
+                 "pedestrian": "pedestrian", "motorcycle": "motorcycle",
+                 "bicycle": "bicycle"}
+
+# ImageNet statistics, verbatim from the model repo normalize_image().
+MONO3D_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+MONO3D_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+
+def intrinsics(w, h, hfov_deg):
+    """Build a pinhole P2 for an image that carries no calibration.
+
+    The model REQUIRES a 3x4 projection matrix as a second input; it is not
+    optional. CVAT job frames ship no calibration, so this assumes a principal
+    point at the image centre, square pixels and no skew, and derives the focal
+    length from an assumed horizontal field of view. KITTI cameras sit near 81
+    degrees (f = 721.5 at width 1242), which is where the default comes from.
+    Metric depth is only ever as good as this guess, which is exactly why this
+    adapter emits a PROJECTED cuboid rather than metric positions.
+    """
+    # Reject a field of view that cannot describe a camera. Without this the
+    # bad values fail SILENTLY, which is worse than loudly: 0 raises an opaque
+    # ZeroDivisionError, 180 yields a focal length of 4e-14 so every projection
+    # collapses, and anything negative or above 180 yields a NEGATIVE focal
+    # length, mirroring the image while still returning an ordinary-looking
+    # matrix that nothing downstream can tell is wrong.
+    if not 0.0 < hfov_deg < 180.0:
+        raise SystemExit(
+            "--hfov must be between 0 and 180 degrees, got %r. It is the "
+            "camera's horizontal field of view; 81 matches KITTI." % hfov_deg)
+    f = (w / 2.0) / math.tan(math.radians(hfov_deg) / 2.0)
+    return np.array([[f, 0.0, w / 2.0, 0.0],
+                     [0.0, f, h / 2.0, 0.0],
+                     [0.0, 0.0, 1.0, 0.0]], dtype=np.float32)
+
+
+def vertical_edges(xyz, whl, theta):
+    """The four vertical edges of a 3D box as (top, bottom) pairs, camera coords.
+
+    KITTI camera convention: x right, y DOWN, z forward, and xyz is the box
+    BOTTOM centre, so the top of the box sits at y - h. theta is yaw about the
+    y axis. Each edge is returned with its own depth so the caller can decide
+    which pair faces the camera, rather than this function having to be right
+    about the sign convention of theta.
+    """
+    w, h, l = float(whl[0]), float(whl[1]), float(whl[2])
+    cx, cy, cz = float(xyz[0]), float(xyz[1]), float(xyz[2])
+    ct, st = math.cos(float(theta)), math.sin(float(theta))
+    out = []
+    for sl in (1.0, -1.0):
+        for sw in (1.0, -1.0):
+            ox, oz = sl * l / 2.0, sw * w / 2.0
+            rx = ct * ox + st * oz
+            rz = -st * ox + ct * oz
+            out.append(((cx + rx, cy - h, cz + rz), (cx + rx, cy, cz + rz)))
+    return out
+
+
+def model_box_to_bottom(xyz, whl):
+    """The mono3d model's box centre turned into the bottom centre vertical_edges wants.
+
+    THE MODEL OUTPUTS THE GEOMETRIC CENTRE, not KITTI's bottom centre. Passing
+    it straight through, as the first version did, put the bottom face at the
+    middle of the car, so every projected cuboid floated half a car's height
+    above its car: 21 px at 28 m on the dashcam fixture. MEASURED against two
+    references the model does not share, its own 2D box and yolo11s's box for
+    the same car: IoU with its own box 0.30-0.42 as the centre was read
+    before, 0.62-0.90 read as the geometric centre, with the bottom edge
+    landing within 0-3 px. KITTI's y points DOWN, so the bottom is h/2 lower.
+    """
+    return np.array([float(xyz[0]), float(xyz[1]) + float(whl[1]) / 2.0,
+                     float(xyz[2])], dtype=np.float32)
+
+
+def project_point(pt, P):
+    """Pinhole projection. Returns None for anything at or behind the image plane."""
+    v = P @ np.array([pt[0], pt[1], pt[2], 1.0], dtype=np.float32)
+    if v[2] <= 1e-6:
+        return None
+    return (float(v[0] / v[2]), float(v[1] / v[2]))
+
+
+def cuboid_corners(xyz, whl, theta, P):
+    """Eight image-space corners in CVAT cuboid order, or None if unprojectable.
+
+    CVAT cuboid.ts builds its four vertical edges as fl=[0,1], fr=[2,3],
+    dr=[4,5], dl=[6,7], with index 0 of each edge the TOP point. The emitted
+    order is therefore fl, fr, dr, dl, each top then bottom.
+
+    Which opposing pair of faces counts as the front is settled here BY DEPTH
+    and not by a yaw convention: the two vertical edges nearer the camera are
+    the front pair, the farther two are dorsal, and within each pair the
+    smaller image x is left. That makes the result independent of how the model
+    defines the sign of theta, which is the detail most likely to be silently
+    wrong.
+    """
+    proj = []
+    for top, bot in vertical_edges(xyz, whl, theta):
+        pt, pb = project_point(top, P), project_point(bot, P)
+        if pt is None or pb is None:
+            return None
+        proj.append({"z": (top[2] + bot[2]) / 2.0,
+                     "u": (pt[0] + pb[0]) / 2.0, "top": pt, "bot": pb})
+    proj.sort(key=lambda e: e["z"])
+    front = sorted(proj[:2], key=lambda e: e["u"])
+    dorsal = sorted(proj[2:], key=lambda e: e["u"])
+    fl, fr = front[0], front[1]
+    dl, dr = dorsal[0], dorsal[1]
+    pts = []
+    for e in (fl, fr, dr, dl):
+        pts.append(e["top"])
+        pts.append(e["bot"])
+    return pts
+
+
+def mono3d_session(path):
+    import onnxruntime as ort
+    path = beside_script(path)
+    if not path.lower().endswith(".onnx"):
+        raise SystemExit("task cuboid needs an .onnx model, got %r" % path)
+    if not os.path.exists(path):
+        raise SystemExit("no such model file: %s" % path)
+    sess = ort.InferenceSession(path, providers=["CPUExecutionProvider"])
+    names = {i.name for i in sess.get_inputs()}
+    if names != {"image", "P2"}:
+        raise SystemExit("unexpected model inputs %s; expected image and P2"
+                         % sorted(names))
+    shape = sess.get_inputs()[0].shape
+    return sess, int(shape[2]), int(shape[3])
+
+
+def mono3d_detect(sess, ih, iw, img_rgb, hfov):
+    """Run one frame. Returns (raw detections, P_full for projecting to pixels)."""
+    h0, w0 = img_rgb.shape[:2]
+    scale = min(ih / float(h0), iw / float(w0))
+    he, we = int(h0 * scale), int(w0 * scale)
+    canvas = np.zeros((ih, iw, 3), dtype=np.float32)
+    canvas[:he, :we] = cv2.resize(img_rgb.astype(np.float32), (we, he),
+                                  interpolation=cv2.INTER_LINEAR)
+    blob = ((canvas / 255.0) - MONO3D_MEAN) / MONO3D_STD
+    blob = np.ascontiguousarray(blob.transpose(2, 0, 1)[None], dtype=np.float32)
+    # P_full projects into ORIGINAL pixels. The model is shown the resized
+    # frame, so it gets rows 0:2 scaled, exactly as the reference repo does.
+    P_full = intrinsics(w0, h0, hfov)
+    P_in = P_full.copy()
+    P_in[0:2, :] *= scale
+    scores, boxes, cls = sess.run(None, {"image": blob,
+                                         "P2": P_in[None].astype(np.float32)})
+    out = []
+    for i in range(len(boxes)):
+        out.append({"score": float(scores[i]),
+                    "name": MONO3D_NAMES[int(cls[i])],
+                    # bottom centre, converted HERE, at the one place the
+                    # model's own convention enters this file
+                    "xyz": model_box_to_bottom(boxes[i][4:7], boxes[i][7:10]),
+                    "whl": boxes[i][7:10],
+                    # the model's own 2D box, in original pixels: an
+                    # independent check on the projected cuboid
+                    "box2d": [float(v) / scale for v in boxes[i][0:4]],
+                    "theta": float(boxes[i][11])})
+    return out, P_full
+
+
+# Cuboid classes are BDD names; the detector check (CORROBORATORS) uses seg's.
+CUBOID_CHECK_NAME = {"pedestrian": "person"}
+
+
+def cuboid_box(pts, W, H):
+    """Inclusive pixel box around a cuboid's eight projected corners, clipped."""
+    us = [p[0] for p in pts]
+    vs = [p[1] for p in pts]
+    return (max(int(min(us)), 0), max(int(min(vs)), 0),
+            min(int(max(us)), W - 1), min(int(max(vs)), H - 1))
+
+
+def adapter_cuboid(frames, label_map, a):
+    """Monocular 3D boxes, projected to CVAT's 2D cuboid layout.
+
+    EVERY CUBOID GETS THE DETECTOR CHECK seg uses (B21, measured 2026-11-16 on
+    27 cuboids over 7 dashcam frames, each looked at): the 15 a same-class
+    yolo11s box covered were all real; the 12 it did not included all three
+    clear errors (a hedge called car, a snowy kerb, a bus called car), two
+    offset cuboids, three real cars the detector missed (one at 0.046, just
+    under the 0.05 floor) and four too small to call. So an uncovered cuboid
+    is kept and scored for review, not deleted, unless its class is strict.
+    """
+    sess, ih, iw = mono3d_session(a.model)
+    check = set(a.corroborate_classes)
+    strict = set(a.strict_classes)
+    detector = None
+    if check or strict:
+        from ultralytics import YOLO
+        detector = YOLO(resolve_weights(a.corroborate_model, a.trust_weights))
+    print("mono3d %s | input %dx%d | hfov %.1f deg ASSUMED (job has no calibration)"
+          % (os.path.basename(a.model), iw, ih, a.hfov), file=sys.stderr)
+    nolabel = sorted(set(MONO3D_NAMES) - set(MONO3D_TO_BDD))
+    print("note: %s are nuScenes-only classes with no BDD label; dropped"
+          % ", ".join(nolabel), file=sys.stderr)
+    print("note: emits the 2D PROJECTED cuboid layout. A 3D point-cloud job "
+          "needs a different 16-float layout and must not use this.",
+          file=sys.stderr)
+    if a.ignore_bottom:
+        print("ignoring the bottom %.0f%% of each frame" % (100.0 * a.ignore_bottom),
+              file=sys.stderr)
+    shapes, totals = [], {}
+    drop = {"conf": 0, "class": 0, "geom": 0, "bottom": 0, "absurd": 0, "strict": 0}
+    review = 0
+    for f in frames:
+        img = np.array(f["load"]())
+        H0, W0 = img.shape[:2]
+        dets, P_full = mono3d_detect(sess, ih, iw, img, a.hfov)
+        det_by_class = {}
+        if detector is not None:
+            got = detector.predict(img[:, :, ::-1], conf=a.corroborate_conf,
+                                   verbose=False)[0]
+            for bb in got.boxes:
+                nm = to_bdd_name(fix(detector.names[int(bb.cls)]))
+                det_by_class.setdefault(nm, []).append([float(v) for v in bb.xyxy[0]])
+        cutoff = img.shape[0] * (1.0 - a.ignore_bottom) if a.ignore_bottom else None
+        n = 0
+        for d in dets:
+            if d["score"] < a.conf:
+                drop["conf"] += 1
+                continue
+            name = MONO3D_TO_BDD.get(d["name"])
+            if name is None or name not in label_map:
+                drop["class"] += 1
+                continue
+            if a.wanted and name not in a.wanted:
+                continue
+            pts = cuboid_corners(d["xyz"], d["whl"], d["theta"], P_full)
+            if pts is None:
+                drop["geom"] += 1
+                continue
+            # A detection at very small depth projects to corners hundreds of
+            # thousands of pixels wide. The maths is right and the shape is
+            # still nonsense, and cuboid_corners cannot catch it because it is
+            # not told the frame size. Measured: a box 40 m long at z = 1.0 m
+            # gives u from -149228 to +150508 on a 1280-wide frame. Four frame
+            # widths is far looser than any real vehicle needs and still
+            # excludes that by three orders of magnitude.
+            us = [p[0] for p in pts]
+            vs = [p[1] for p in pts]
+            if (max(us) - min(us) > 4 * W0) or (max(vs) - min(vs) > 4 * H0):
+                drop["absurd"] += 1
+                continue
+            if cutoff is not None and min(p[1] for p in pts) >= cutoff:
+                # The whole cuboid sits inside the ignored band. This is not a
+                # tidiness filter: measured on a dashcam frame, the recorder
+                # burns a timestamp into the bottom strip and the detector reads
+                # those blocky white glyphs as cars, inventing four of them at
+                # 55-70 m while placing them at the image bottom, which is
+                # self-contradictory. Real traffic projects to v 340-388 and the
+                # invented cars to v 688-739, so the band separates them cleanly.
+                # (Re-measured after model_box_to_bottom; the first numbers,
+                # 321-368 and 677-728, came from cuboids drawn h/2 too high.)
+                drop["bottom"] += 1
+                continue
+            shape = ck.cuboid(label_map[name], f["index"], pts)
+            if detector is not None:
+                verdict, score = region_verdict(CUBOID_CHECK_NAME.get(name, name),
+                                                cuboid_box(pts, W0, H0),
+                                                det_by_class, check, strict)
+                if verdict == "drop":
+                    drop["strict"] += 1
+                    continue
+                if score is not None:
+                    shape["score"] = score
+                    review += score == SCORE_REVIEW
+            shapes.append(shape)
+            totals[name] = totals.get(name, 0) + 1
+            n += 1
+        print("  frame %3d  %-28s %3d cuboids" % (f["index"], f["name"][-28:], n),
+              file=sys.stderr)
+    print("dropped: %d under --conf, %d class with no BDD label, %d not projectable, "
+          "%d wholly inside the ignored bottom band, %d projecting absurdly large"
+          % (drop["conf"], drop["class"], drop["geom"], drop["bottom"],
+             drop["absurd"]), file=sys.stderr)
+    if detector is not None:
+        print("  %d of %d cuboid(s) no %s box covers, scored %.1f for review%s"
+              % (review, len(shapes), a.corroborate_model, SCORE_REVIEW,
+                 ("; %d dropped as strict" % drop["strict"]) if drop["strict"] else ""),
+              file=sys.stderr)
+    return shapes, totals
+
+
+def ordered_frames(frames):
+    """Frames in frame-index order, as a new list.
+
+    Its own function rather than a sorted() call inside the adapter, because
+    it is the one precondition tracking has that no other task does, and
+    buried in a loop it was not testable. Mutation testing found exactly
+    that: deleting the sort broke nothing in the suite.
+
+    Every other adapter treats frames independently, so order was free. A
+    tracker carries state from one call to the next, so out-of-order frames
+    produce confident nonsense rather than an error.
+    """
+    return sorted(frames, key=lambda f: f["index"])
+
+
+def split_reappearances(shapes, gate_floor=90.0, frac=0.55):
+    """Cut a track where the object reappears too far away to be itself.
+
+    Returns a list of shape runs, one per surviving identity.
+
+    THIS WAS LEARNED EXPENSIVELY IN THIS WORKSPACE and is not a precaution I
+    invented. On the Day 5 MOT lab (2026-11-13, 5 people over 150 frames of
+    MOT17-09) one track had a person vanish at x=1268 on frame 117 and
+    "reappear" at x=458 on frame 134: an 810 px jump in 16 frames, which is a
+    different person. It passed every check that had been written, because a
+    per-frame jump audit cannot see a jump that happens INSIDE a gap. There
+    are no per-frame steps across a gap to measure.
+
+    The gate is CONSTANT, which is the other half of the same lesson. The
+    first version grew the gate with the miss count, reached roughly 784 px
+    after a long absence, and cheerfully swallowed a stranger. A gate that
+    relaxes the longer an object has been missing is a gate that is loosest
+    exactly when the evidence is weakest.
+
+    So: under-bridge rather than over-bridge. Two short true tracks cost an
+    annotator a merge; one track holding two people costs them finding it
+    first, and CVAT interpolates smoothly across the lie in the meantime.
+    """
+    if len(shapes) < 2:
+        return [shapes]
+    runs, run = [], [shapes[0]]
+    for prev, cur in zip(shapes, shapes[1:]):
+        if cur["frame"] - prev["frame"] > 1:
+            px1, py1, px2, py2 = prev["points"]
+            cx1, cy1, cx2, cy2 = cur["points"]
+            jump = math.hypot((cx1 + cx2) / 2.0 - (px1 + px2) / 2.0,
+                              (cy1 + cy2) / 2.0 - (py1 + py2) / 2.0)
+            if jump > max(gate_floor, frac * abs(py2 - py1)):
+                runs.append(run)
+                run = [cur]
+                continue
+        run.append(cur)
+    runs.append(run)
+    return runs
+
+
+# The COCO skeleton: which joints are joined by a limb. Written 0-based
+# against COCO17 above; COCO publishes it 1-based, so every index here is one
+# less than the number in that table.
+COCO17_EDGES = [
+    (15, 13), (13, 11),          # left ankle - knee - hip
+    (16, 14), (14, 12),          # right ankle - knee - hip
+    (11, 12),                    # hip to hip
+    (5, 11), (6, 12),            # shoulder down to hip, each side
+    (5, 6),                      # shoulder to shoulder
+    (5, 7), (7, 9),              # left shoulder - elbow - wrist
+    (6, 8), (8, 10),             # right shoulder - elbow - wrist
+    (1, 2), (0, 1), (0, 2),      # eyes and nose
+    (1, 3), (2, 4),              # eye to ear
+    (3, 5), (4, 6),              # ear to shoulder
+]
+
+# Where each joint sits in the little figure CVAT draws in its label editor.
+# A template space of roughly 0..100, nothing to do with image pixels.
+# Laid out as a person FACING the viewer, so the subject's left is drawn on
+# the viewer's right, which is why left_* carries the larger x.
+COCO17_TEMPLATE = [
+    (50, 10),                    # nose
+    (54, 7), (46, 7),            # left eye, right eye
+    (59, 9), (41, 9),            # left ear, right ear
+    (63, 22), (37, 22),          # left shoulder, right shoulder
+    (69, 38), (31, 38),          # left elbow, right elbow
+    (73, 53), (27, 53),          # left wrist, right wrist
+    (57, 52), (43, 52),          # left hip, right hip
+    (59, 72), (41, 72),          # left knee, right knee
+    (60, 92), (40, 92),          # left ankle, right ankle
+]
+
+
+def adapter_skeleton(frames, label_map, a):
+    """Human pose as a CVAT SKELETON: joints joined by limbs.
+
+    WHY THIS IS A SEPARATE TASK AND NOT A FLAG ON pose. `pose` emits all 17
+    joints of a person as ONE points shape. CVAT receives 34 numbers with
+    nothing saying which pair is an elbow, so it draws a cloud of dots and an
+    annotator cannot grab a single wrist. A skeleton gives every joint its own
+    sub-shape bound to its own sublabel, and the LABEL carries the edge list,
+    which is what lets CVAT draw the limbs. The shape type is different, so
+    the registry entry is different.
+
+    A JOINT THE MODEL COULD NOT SEE IS MARKED outside, NEVER DROPPED. The
+    elements are positional: drop the left ear and every joint after it
+    silently becomes a different joint. Marking it absent keeps the mapping
+    and tells the annotator the truth.
+    """
+    from ultralytics import YOLO
+    model = YOLO(resolve_weights(a.model, a.trust_weights))
+    parent = a.skeleton_label
+    if parent not in label_map:
+        raise SystemExit(
+            "this job has no label called %r to hang a skeleton on. Labels "
+            "here: %s. Pass --skeleton-label to choose one."
+            % (parent, ", ".join(sorted(label_map))))
+    # Offline runs have no server and therefore no sublabel ids. Placeholders
+    # keep --dry-run honest about geometry while being obviously not real;
+    # the push paths look the ids up and re-key before anything is sent.
+    joint_ids = getattr(a, "joint_ids", None) or {
+        n: 10000 + i for i, n in enumerate(COCO17)}
+
+    shapes, totals, dropped, absent = [], {}, 0, 0
+    for f in frames:
+        img = np.array(f["load"]())[:, :, ::-1]          # PIL RGB -> cv2 BGR
+        res = model.predict(img, conf=a.conf, verbose=False)[0]
+        n = 0
+        kp = res.keypoints
+        if kp is not None and kp.xy is not None:
+            confs = kp.conf
+            for i, person in enumerate(kp.xy):
+                # Which joints count as seen is joints_seen's rule, shared
+                # with pose; its docstring holds the measurement.
+                visible = joints_seen(person, confs[i] if confs is not None else None,
+                                      a.kp_conf)
+                elements, seen = [], 0
+                for j, name in enumerate(COCO17):
+                    x, y = float(person[j][0]), float(person[j][1])
+                    missing = not visible[j]
+                    elements.append(ck.skeleton_element(
+                        joint_ids[name], f["index"], x, y, outside=missing))
+                    seen += 0 if missing else 1
+                if seen < a.min_joints:
+                    dropped += 1
+                    continue
+                # Counted AFTER the drop, so the numerator and the
+                # denominator describe the same set of figures. Counting it
+                # before made two kept skeletons holding 23 visible joints
+                # report as 24% visible, because a discarded figure's 17
+                # absent joints were being divided by the kept ones.
+                absent += len(COCO17) - seen
+                shapes.append(ck.skeleton(label_map[parent], f["index"],
+                                          elements))
+                totals[parent] = totals.get(parent, 0) + 1
+                n += 1
+        print("  frame %3d  %-28s %3d skeleton(s)"
+              % (f["index"], f["name"][-28:], n), file=sys.stderr)
+    if dropped:
+        print("  %d figure(s) had fewer than %d visible joints and were dropped"
+              % (dropped, a.min_joints), file=sys.stderr)
+    if shapes:
+        print("  %d joint(s) of %d marked outside, so %.0f%% were visible"
+              % (absent, len(shapes) * len(COCO17),
+                 100.0 * (1 - absent / float(len(shapes) * len(COCO17)))),
+              file=sys.stderr)
+    return shapes, totals
+
+
+def adapter_tracking(frames, label_map, a):
+    """Follow the same object across frames and emit CVAT tracks, not shapes.
+
+    WHAT MAKES THIS DIFFERENT FROM adapter_bbox IS IDENTITY, not detection.
+    bbox answers "what is in this frame". This answers "which of these is the
+    same car as last frame", and that second answer is the whole content of a
+    CVAT track. The detections may be identical; the payload is not.
+
+    ByteTrack through ultralytics rather than an associator written here. The
+    part that makes tracking survive a missed detection is the motion model,
+    and a Kalman filter rewritten in this file would be strictly worse than
+    the one already installed with a dependency the tool already has.
+    --tracker botsort.yaml swaps in appearance re-identification, which holds
+    an identity better through an occlusion and costs speed.
+
+    TWO DECISIONS WORTH KNOWING ABOUT.
+
+    Frames are sorted by index before anything runs. Every other adapter
+    treats frames independently, so order was free; here a shuffled sequence
+    silently produces nonsense, because the tracker's state is carried from
+    one call to the next.
+
+    A gap is interpolated, but only when the object reappears somewhere it
+    plausibly could have gone. See split_reappearances below for why that
+    qualification is not optional.
+    """
+    from ultralytics import YOLO
+    model = YOLO(resolve_weights(a.model, a.trust_weights))
+    names = model.names
+    ordered = ordered_frames(frames)
+    n_frames = len(ordered)
+    unmapped = sorted({fix(n) for n in names.values()} - set(label_map))
+    if unmapped:
+        print("note: this job has no label for %s - those detections are dropped"
+              % ", ".join(unmapped), file=sys.stderr)
+
+    seen, no_id = {}, 0
+    for f in ordered:
+        img = np.array(f["load"]())[:, :, ::-1]          # PIL RGB -> cv2 BGR
+        res = model.track(img, conf=a.conf, persist=True, tracker=a.tracker,
+                          verbose=False)[0]
+        n = 0
+        for b in (res.boxes or []):
+            if b.id is None:
+                # The detector saw something the tracker would not commit an
+                # identity to. A shape with no id cannot join a track, and
+                # inventing one would fabricate the very thing being measured.
+                no_id += 1
+                continue
+            name = to_bdd_name(fix(names[int(b.cls)]))
+            if a.wanted and name not in a.wanted:
+                continue
+            if name not in label_map:
+                continue
+            tid = int(b.id)
+            x1, y1, x2, y2 = [float(v) for v in b.xyxy[0]]
+            rec = seen.setdefault(tid, {"label": name, "shapes": []})
+            rec["shapes"].append(ck.tracked_shape(
+                f["index"], "rectangle", [x1, y1, x2, y2]))
+            n += 1
+        print("  frame %3d  %-28s %3d tracked"
+              % (f["index"], f["name"][-28:], n), file=sys.stderr)
+
+    if no_id:
+        print("  %d detection(s) carried no track id and were dropped" % no_id,
+              file=sys.stderr)
+
+    tracks, totals, spans, gappy, split = [], {}, [], 0, 0
+    for tid in sorted(seen):
+        rec = seen[tid]
+        runs = split_reappearances(rec["shapes"], a.track_gate)
+        split += len(runs) - 1
+        for shapes in runs:
+            span = shapes[-1]["frame"] - shapes[0]["frame"] + 1
+            if span > len(shapes):
+                gappy += 1
+            if span < a.min_track_frames:
+                # A one or two frame identity is usually a false positive the
+                # tracker never confirmed, and it costs an annotator more to
+                # delete than it saves.
+                continue
+            tracks.append(ck.track(label_map[rec["label"]],
+                                   ck.close_track(shapes, n_frames)))
+            totals[rec["label"]] = totals.get(rec["label"], 0) + 1
+            spans.append(span)
+
+    if split:
+        print("  %d track(s) cut where the object reappeared further than the "
+              "gate allows; see split_reappearances" % split, file=sys.stderr)
+
+    if spans:
+        print("  %d track(s) kept, spans %d-%d frames, median %d; %d had gaps"
+              % (len(tracks), min(spans), max(spans),
+                 sorted(spans)[len(spans) // 2], gappy), file=sys.stderr)
+    dropped = len(seen) - len(tracks)
+    if dropped:
+        print("  %d identity/identities seen on fewer than %d frames were "
+              "dropped" % (dropped, a.min_track_frames), file=sys.stderr)
+    return tracks, totals
+
+
+ADAPTERS = {"seg": adapter_seg, "bbox": adapter_bbox, "pose": adapter_pose,
+            "face": adapter_face, "hand": adapter_hand,
+            "drivable": adapter_drivable, "lane": adapter_lane,
+            "cuboid3d": adapter_cuboid, "tracking": adapter_tracking,
+            "skeleton": adapter_skeleton,
+            # Same adapter: the model work is identical and only the emission
+            # differs, so the two cannot drift apart. adapter_seg branches on
+            # a.task, which means the verified polygon path is untouched.
+            "segmask": adapter_seg}
+
+
+# Which tasks honour --ignore-bottom, and what they do with it. The two
+# behaviours differ for a reason worth keeping: a mask can be cut off at the
+# line, while a cuboid is rigid and can only be kept or dropped whole. The six
+# tasks absent from this map ignored the flag SILENTLY, which was the defect.
+# test_geometry checks this map against the adapter sources, so it cannot rot.
+IGNORE_BOTTOM = {
+    "seg": "clips each mask at the line",
+    "cuboid3d": "drops a cuboid lying wholly below the line",
+}
+
+
+def ignore_bottom_warning(task, frac):
+    """Warn when --ignore-bottom would be accepted and then do nothing. Pure.
+
+    A flag that is silently ignored is worse than one that is rejected: the
+    caller believes the dashboard was excluded and it was not.
+    """
+    if not frac or task in IGNORE_BOTTOM:
+        return None
+    return ("--ignore-bottom %g has no effect on task %r and is being ignored. "
+            "Only these honour it: %s."
+            % (frac, task, "; ".join("%s %s" % (k, v)
+                                     for k, v in sorted(IGNORE_BOTTOM.items()))))
+
+
+def write_plan(a, n_shapes=None):
+    """The server-side changes this run would make, in plain words.
+
+    Pure, so what counts as a write is testable rather than scattered through
+    main(). An empty list means the run touches nothing on the server, which
+    is what --dry-run guarantees and what the offline --images path does
+    anyway.
+    """
+    out = []
+    if a.job and a.clear:
+        out.append("delete every source=auto shape already in job %d" % a.job)
+    if a.job and a.push:
+        out.append("add %s shape(s) to job %d"
+                   % ("N" if n_shapes is None else n_shapes, a.job))
+    return out
+
+
+def run_problems(a):
+    """Reasons this combination of flags cannot do anything useful.
+
+    Pure, and returned rather than raised, so main() can report them through
+    argparse and keep argparse's own exit code and usage text.
+    """
+    out = []
+    if not a.job and not a.images:
+        out.append("need --job or --images")
+    if (not a.push and not a.clear and not a.stats and not a.dry_run
+            and not getattr(a, "preview", None) and not getattr(a, "show", False)):
+        out.append("nothing would happen: pass --push, --clear, --stats, "
+                   "--dry-run, --preview or --show")
+    return out
+
+
+def unbuilt_refusal(spec, task_name, model):
+    """Why a task that is not ready cannot run, or None if it can. Pure.
+
+    An explicit --model is the override: it says the caller knows the registry
+    has nothing and wants to try something anyway.
+    """
+    if model or spec["status"] not in ("blocked", "unbuilt"):
+        return None
+    lines = ["task %r is %s: %s" % (task_name, spec["status"], spec["why"])]
+    if spec.get("alternatives"):
+        lines.append("candidates not yet tried: " + ", ".join(spec["alternatives"]))
+    lines.append("pass --model explicitly if you want to try one anyway")
+    return "\n".join(lines)
+
+
+# Tasks whose registry judges run unless --ensemble says otherwise. Only
+# bbox: the one task where a judge was measured as a REVIEWER (see box_score).
+# The seg judges were measured on people and fell short (B1), and nobody has
+# measured the pose judge, so both stay opt-in.
+DEFAULT_JUDGED = ("bbox",)
+
+
+def resolve_options(a, spec):
+    """Fill in the values derived from the registry and the raw flags. Pure."""
+    a.model = a.model or spec["default_model"]
+    a.wanted = {c.strip() for c in a.classes.split(",")} if a.classes else None
+    if a.ensemble is None and getattr(a, "task", None) in DEFAULT_JUDGED:
+        # A judge that IS the primary model can only agree with it, which
+        # would confirm every box and review none. Leave it out instead.
+        mine = os.path.basename(str(a.model))
+        a.ensemble = [m for m in spec.get("judges") or []
+                      if os.path.basename(m) != mine]
+    else:
+        # Given explicitly, "" included, which is how to switch it off.
+        a.ensemble = ([m.strip() for m in a.ensemble.split(",") if m.strip()]
+                      if a.ensemble else [])
+    return a
+
+
+def preview_name(frame):
+    """A safe file name for one frame's preview picture: NNN_<frame name>.png."""
+    base = os.path.splitext(str(frame["name"]).replace("\\", "/").rsplit("/", 1)[-1])[0]
+    base = "".join(c if c.isalnum() or c in "._-" else "_" for c in base) or "frame"
+    return "%03d_%s.png" % (frame["index"], base)
+
+
+def write_preview(frames, shapes, spec, kind, names, out_dir=None, show=False):
+    """Draw what a run produced, so it can be looked at before --push.
+
+    One picture per frame, drawn the way demo.py draws its demos, named with
+    THIS job's labels (`names` is label id -> name), and anything scored under
+    0.5 tagged REVIEW. Pictures go to out_dir, to a window, or both. The data
+    rule is the caller's: main() refuses --preview against a remote host
+    before it logs in, and a window writes nothing.
+    """
+    import demo
+    flat = shapes
+    if kind == "tracks":
+        # A track holds one rectangle per frame. Each is drawn with its label
+        # and track number, so an identity can be followed from frame to frame.
+        flat = []
+        for tid, t in enumerate(shapes):
+            name = "%s #%d" % (names.get(t["label_id"], "?"), tid)
+            for s in t["shapes"]:
+                if not s.get("outside"):
+                    flat.append(dict(s, label_id=t["label_id"], _name=name))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    showing = show
+    for f in frames:
+        img, _ = demo.render_shapes(f, flat, spec["shape"], names=names)
+        if out_dir:
+            cv2.imwrite(os.path.join(out_dir, preview_name(f)), img)
+        if showing:
+            try:
+                cv2.namedWindow("preview", cv2.WINDOW_NORMAL)
+                cv2.setWindowTitle("preview", "preview: frame %d of %d (any key: next, "
+                                   "Esc: stop)" % (f["index"] + 1, len(frames)))
+                cv2.imshow("preview", img)
+                if cv2.waitKey(0) == 27:
+                    showing = False
+            except cv2.error as e:
+                print("could not open a preview window: %s" % str(e).strip().splitlines()[-1],
+                      file=sys.stderr)
+                showing = False
+    if show:
+        try:
+            cv2.destroyAllWindows()
+        except cv2.error:
+            pass
+    if out_dir:
+        print("preview: %d picture(s) in %s" % (len(frames), out_dir), file=sys.stderr)
+
+
+def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    # No arguments used to be an error ("--task is required"). It now starts
+    # the guided mode, which asks the questions and then runs this same
+    # function with the flags it built, so it cannot drift from the CLI.
+    if not argv:
+        import guide
+        return guide.run(main)
+    reg = load_registry()
+    p = argparse.ArgumentParser(description="Pre-annotate a CVAT job, model chosen by task")
+    p.add_argument("--tasks", action="store_true", help="list tasks and the model each uses")
+    p.add_argument("--task", choices=sorted(reg), help="what kind of annotation this job needs")
+    src = p.add_mutually_exclusive_group()
+    src.add_argument("--job", type=int, help="CVAT job id")
+    src.add_argument("--images", help="a local image directory instead")
+    p.add_argument("--host", default="https://cvat.edufun.ai")
+    p.add_argument("--user", help="CVAT username for interactive login")
+    p.add_argument("--model", help="override the task's default model")
+    p.add_argument("--classes", help="only emit these comma-separated class names")
+    p.add_argument("--ensemble", metavar="LIST",
+                   help="seg, bbox, pose: comma-separated judge models. The main model "
+                        "proposes, these vote. bbox runs its registry judge (yolo11s.pt) by "
+                        "default and writes score 1.0 to a box the judge also finds, 0.4 to "
+                        "one it does not; pass --ensemble \"\" to switch that off. For seg "
+                        "pick DIFFERENT architectures: two Mask2Formers agree 83%% and add "
+                        "nothing, whereas SegFormer vs Mask2Former agree 70%% and genuinely "
+                        "disagree.")
+    p.add_argument("--corroborate-classes", type=csv_list,
+                   default=DEFAULT_CORROBORATE, metavar="LIST",
+                   help="seg/segmask/cuboid3d: classes a DETECTOR must vouch for. A region "
+                        "it confirms gets score 1.0; one it does not gets 0.4 and "
+                        "shows up in CVAT under Filters -> Score < 0.5. Default: "
+                        "every class a detector can name. Measured on people (0 of "
+                        "7 hallucinations confirmed, 7 of 12 real ones) and on "
+                        "vehicles (3 left unconfirmed, all 3 wrong). Empty string "
+                        "turns it off")
+    p.add_argument("--strict-classes", type=csv_list, default="", metavar="LIST",
+                   help="seg/segmask/cuboid3d: DROP an unconfirmed region of these classes "
+                        "instead of flagging it. Precision first, at a stated "
+                        "cost: on the measured fixtures strict person removed all "
+                        "7 hallucinations and 5 of 12 real people with them")
+    p.add_argument("--corroborate-model", default="yolo11s.pt", metavar="WEIGHTS",
+                   help="seg/segmask/cuboid3d: the detector that does the vouching")
+    p.add_argument("--recover-misses", action=argparse.BooleanOptionalAction,
+                   default=True,
+                   help="seg/segmask: add a person the detector sees but the "
+                        "segmenter left out, when a SECOND segmenter outlines "
+                        "it. Real geometry or nothing: where no second model "
+                        "has the person, it is reported for drawing by hand "
+                        "rather than invented as a box. Recoveries get score "
+                        "0.4. --no-recover-misses skips the second model")
+    p.add_argument("--recover-model",
+                   default="nvidia/segformer-b5-finetuned-cityscapes-1024-1024",
+                   metavar="MODEL", help="seg/segmask: the second segmenter")
+    p.add_argument("--recover-conf", type=float, default=0.25, metavar="C",
+                   help="seg/segmask: detector confidence floor for ADDING a "
+                        "person. Higher than --corroborate-conf on purpose: a "
+                        "wrong addition is a new error, a wrong vouch is not")
+    p.add_argument("--recover-min-share", type=float, default=0.30, metavar="F",
+                   help="seg/segmask: share of the detector box the second "
+                        "segmenter must call person before it is recovered")
+    p.add_argument("--corroborate-conf", type=float, default=0.05, metavar="C",
+                   help="seg/segmask/cuboid3d: detector confidence floor for vouching. Low "
+                        "on purpose: across every threshold measured the detector "
+                        "never vouched for a hallucination, and dropping from 0.25 "
+                        "to 0.05 raised real people confirmed from 3 to 7 of 12")
+    p.add_argument("--min-agreement", type=float, default=0.0, metavar="F",
+                   help="drop a region unless this fraction of judge pixels backs it. "
+                        "Default 0 = reject nothing, only report. Measured per class, "
+                        "car sits near 0.96 but sidewalk near 0.30, both legitimately, "
+                        "so a global cut-off deletes real regions. Raise it only "
+                        "together with --classes limited to object classes.")
+    p.add_argument("--point-label", help="keypoint tasks: which job label holds the points")
+    p.add_argument("--max-subjects", type=int, default=10,
+                   help="face/hand: how many subjects to look for per frame")
+    p.add_argument("--hand-conf", type=float, default=DEFAULT_HAND_CONF, metavar="C",
+                   help="hand: a second pass at this detection and presence "
+                        "confidence adds hands MediaPipe's default 0.5 misses, "
+                        "each scored 0.4 for review; hands the default finds "
+                        "are unchanged. Measured: 4 of 5 visible hands on the "
+                        "fixtures instead of 2. 0.5 or more turns the pass off")
+    p.add_argument("--conf", type=float, default=0.25, help="detector confidence threshold")
+    p.add_argument("--hfov", type=float, default=81.0, metavar="DEG",
+                   help="cuboid: assumed horizontal field of view, used to build the P2 "
+                        "intrinsics the model requires as an input. CVAT frames carry no "
+                        "calibration, so this is a GUESS. 81 matches KITTI (f=721.5 at "
+                        "width 1242). Metric depth scales with it directly; the projected "
+                        "cuboid is far less sensitive, which is why this task emits corners.")
+    p.add_argument("--kp-tol", type=float, default=0.25, metavar="F",
+                   help="pose ensemble: joint displacement counted as full disagreement, as a "
+                        "fraction of the person's bounding-box diagonal. 0.25 is measured, not "
+                        "guessed: two pose models placed joints 0.038-0.058 apart on real "
+                        "people but 0.396 apart on a hand they both mistook for a person. "
+                        "Small sample (n=3), but a 7x separation.")
+    p.add_argument("--iou-match", type=float, default=0.5, metavar="F",
+                   help="bbox ensemble: IoU at which a judge box counts as the same object")
+    p.add_argument("--min-area", type=float, default=200.0, help="seg only: drop small blobs")
+    p.add_argument("--epsilon", type=float, default=DEFAULT_EPSILON,
+                   help="seg/drivable: polygon simplification as a fraction of the "
+                        "outline's length. Default 0.0007: measured a third less "
+                        "export error than 0.0015 for 38%% more vertices; raise it "
+                        "for lighter polygons")
+    p.add_argument("--ignore-bottom", type=float, default=0.0, metavar="FRAC",
+                   help="leave the bottom FRAC unlabelled, for the dashboard or "
+                        "bonnet. Only two tasks honour it and they differ: seg "
+                        "CLIPS each mask at the line, cuboid3d DROPS a cuboid "
+                        "lying wholly below it, because a mask can be cut and a "
+                        "rigid box cannot. Passing it to any other task prints a "
+                        "warning and does nothing.")
+    p.add_argument("--limit", type=int, help="only the first N frames")
+    p.add_argument("--cache", metavar="DIR", help="keep frames; local hosts only unless overridden")
+    p.add_argument("--quality", default="compressed", choices=["compressed", "original"])
+    p.add_argument("--lane-label", help="lane: which of the 8 lane/ classes to assign")
+    p.add_argument("--min-lane-pixels", type=int, default=120,
+                   help="lane: ignore blobs smaller than this many pixels")
+    p.add_argument("--lane-step", type=int, default=12,
+                   help="lane: sample the centre line every N pixels")
+    p.add_argument("--force-track", action="store_true",
+                   help="run a task against a job from the other COURSE track "
+                        "anyway. Nothing to do with object tracking: see "
+                        "--tracker and --task tracking for that")
+    p.add_argument("--tracker", default="bytetrack.yaml",
+                   metavar="YAML",
+                   help="tracking: which ultralytics tracker to associate "
+                        "identities with. bytetrack.yaml is motion only and "
+                        "fast; botsort.yaml adds appearance re-identification, "
+                        "which holds an identity better through an occlusion "
+                        "and runs slower")
+    p.add_argument("--skeleton-label", default="person", metavar="NAME",
+                   help="skeleton: which job label the skeleton hangs on")
+    p.add_argument("--kp-conf", type=float, default=0.5, metavar="C",
+                   help="skeleton, pose: a joint scoring below this counts as "
+                        "not seen. skeleton marks it outside and keeps its "
+                        "place, because the elements are positional; pose "
+                        "leaves it out of the points list, because a points "
+                        "shape cannot say a point is hidden. 0 keeps every "
+                        "joint")
+    p.add_argument("--min-joints", type=int, default=DEFAULT_MIN_JOINTS, metavar="N",
+                   help="skeleton, pose: discard a figure with fewer than N "
+                        "joints seen. Measured: figures with 0-2 were slivers "
+                        "at the frame edge, a pair of arms or a raised fist; "
+                        "figures with 3-4 were real people seen in part, which "
+                        "5 used to drop")
+    p.add_argument("--track-gate", type=float, default=90.0, metavar="PX",
+                   help="tracking: after a detection gap, an object that "
+                        "reappears further than this (or 0.55x its height, "
+                        "whichever is larger) is treated as a different "
+                        "object and the track is cut. Measured on the Day 5 "
+                        "MOT lab: a gate that grew with the miss count "
+                        "bridged an 810 px teleport between two people")
+    p.add_argument("--min-track-frames", type=int, default=3, metavar="N",
+                   help="tracking: discard an identity seen on fewer than N "
+                        "frames. A one or two frame track is usually a false "
+                        "positive the tracker never confirmed, and costs an "
+                        "annotator more to delete than it saves")
+    p.add_argument("--trust-weights", action="store_true",
+                   help="allow loading .pt weights from a publisher not on the trusted list. "
+                        "A .pt is a pickle and loading it executes code, so check the repo first.")
+    p.add_argument("--allow-local-copy", action="store_true",
+                   help="permit --cache or --preview against a non-local host")
+    p.add_argument("--preview", metavar="DIR",
+                   help="write one picture per frame into DIR with the shapes "
+                        "drawn and review shapes tagged, to look at before "
+                        "--push. Local CVAT and image folders only, unless "
+                        "--allow-local-copy: a remote platform's frames stay on it")
+    p.add_argument("--show", action="store_true",
+                   help="show the same pictures in a window instead, one frame "
+                        "at a time (any key: next, Esc: stop). Nothing is "
+                        "written, so it works against any host")
+    p.add_argument("--guide", action="store_true",
+                   help="ask step by step instead of taking flags; the same as "
+                        "running with no arguments")
+    p.add_argument("--clear", action="store_true", help="delete existing source=auto shapes first")
+    p.add_argument("--yes", action="store_true", help="skip the --clear confirmation")
+    p.add_argument("--push", action="store_true", help="write the shapes into the job")
+    p.add_argument("--dry-run", action="store_true",
+                   help="do everything except change the server: run the model, "
+                        "validate the shapes, then print what WOULD be written. "
+                        "It overrides --push and --clear rather than combining "
+                        "with them, so a dry run can never write.")
+    p.add_argument("--stats", action="store_true", help="per-class counts at the end")
+    a = p.parse_args(argv)
+
+    if a.guide:
+        import guide
+        return guide.run(main)
+    if a.tasks:
+        return print_registry(reg)
+    if not a.task:
+        p.error("--task is required (or --tasks to list them)")
+
+    spec = reg[a.task]
+    refusal = unbuilt_refusal(spec, a.task, a.model)
+    if refusal:
+        raise SystemExit(refusal)
+    resolve_options(a, spec)
+
+    warning = ignore_bottom_warning(a.task, a.ignore_bottom)
+    if warning:
+        print("WARNING: " + warning, file=sys.stderr)
+
+    # Reported through argparse, not raised, so the exit code and the usage
+    # text stay whatever argparse produces. The order matters: the unbuilt
+    # refusal above comes first, as it always has.
+    for problem in run_problems(a):
+        p.error(problem)
+
+    token = None
+    if a.job:
+        ck.enforce_data_policy(a.host, a.cache, None, a.allow_local_copy,
+                               preview=a.preview)
+        token = ck.token_for(a.host, a.user)
+        # Every adapter writes 2D image geometry, so a 3D point-cloud job can
+        # receive none of them correctly. This used to be checked only for the
+        # cuboid task, which left the same hazard open for every other one:
+        # CVAT accepts 2D coordinates on a 3D job without complaint and reads
+        # them as metres.
+        dim = ck.job_dimension(a.host, token, a.job)
+        why = ck.dimension_verdict(dim, a.task, spec["shape"])
+        if why:
+            raise SystemExit("refusing to write to job %d: %s The server "
+                             "would accept it silently, so this run stops "
+                             "here." % (a.job, why))
+        if dim is None:
+            print("WARNING: could not read the dimension of job %d. If it is a "
+                  "3D point-cloud task then every shape below is the wrong "
+                  "kind of geometry and the server will not say so." % a.job,
+                  file=sys.stderr)
+        else:
+            print("job %d is %s, which suits %s"
+                  % (a.job, dim, spec["shape"]), file=sys.stderr)
+        if a.clear and a.dry_run:
+            print("DRY RUN: would delete every source=auto shape already in "
+                  "job %d, and has not." % a.job, file=sys.stderr)
+        elif a.clear:
+            def ask(n_auto, n_manual):
+                if a.yes:
+                    return True
+                return input("delete %d auto shapes from job %d? %d others stay. [y/N] "
+                             % (n_auto, a.job, n_manual)).strip().lower() in ("y", "yes")
+            print("cleared %d" % ck.clear_auto_shapes(a.host, token, a.job, ask), file=sys.stderr)
+            if not a.push:
+                return 0
+        frames = ck.fetch_frames(a.host, token, a.job, a.quality, a.cache)
+        label_map = ck.label_ids(a.host, token, a.job)
+    else:
+        frames = ck.local_frames(a.images)
+        label_map = {n: i for i, n in enumerate(CITYSCAPES19 + BDD_DET + BDD_AREA + BDD_LANE)}
+    if a.limit:
+        frames = frames[:a.limit]
+
+    check_track(frames, spec, a.task, a.force_track)
+    print("task %s | shape %s | model %s | %d frames"
+          % (a.task, spec["shape"], a.model, len(frames)), file=sys.stderr)
+    t0 = time.time()
+    shapes, totals = ADAPTERS[a.task](frames, label_map, a)
+    dt = time.time() - t0
+    # A track is not a shape and does not go in the same array of the payload.
+    # The registry says which a task produces, so the decision lives next to
+    # the task definition rather than in an if-statement that has to be found.
+    kind = spec.get("kind", "shapes")
+    noun = "track" if kind == "tracks" else "shape"
+    print("\n%d %ss over %d frames in %.1fs (%.2fs/frame)"
+          % (len(shapes), noun, len(frames), dt, dt / max(len(frames), 1)),
+          file=sys.stderr)
+    if a.stats:
+        for k in sorted(totals, key=lambda k: -totals[k]):
+            print("  %-16s %4d" % (k, totals[k]), file=sys.stderr)
+    if a.preview or a.show:
+        names = {v: k for k, v in label_map.items()}
+        write_preview(frames, shapes, spec, kind, names, a.preview, a.show)
+
+    if a.dry_run:
+        # Validate here rather than on the server, so a dry run tells you
+        # whether the real one would be rejected.
+        print("", file=sys.stderr)
+        print("DRY RUN: nothing was sent to the server.", file=sys.stderr)
+        try:
+            if kind == "tracks":
+                # len(frames) is passed so the terminator rule is checked:
+                # without it a track that ends early is accepted here and
+                # then held open by CVAT to the end of the task.
+                ck.validate_tracks(shapes, len(frames))
+            else:
+                ck.validate_shapes(shapes)
+            print("  %d %s(s) pass validation" % (len(shapes), noun),
+                  file=sys.stderr)
+        except ValueError as e:
+            print("  VALIDATION WOULD FAIL: %s" % e, file=sys.stderr)
+        plan = write_plan(a, len(shapes))
+        for line in plan:
+            print("  would %s" % line, file=sys.stderr)
+        if not plan:
+            print("  neither --push nor --clear was given, so a real run would "
+                  "write nothing either", file=sys.stderr)
+    elif a.push and a.job:
+        if kind == "tracks":
+            n = ck.push_tracks(a.host, token, a.job, shapes, len(frames))
+        else:
+            n = ck.push_shapes(a.host, token, a.job, shapes)
+        print("pushed %d %ss into job %d" % (n, noun, a.job), file=sys.stderr)
+        print("server says: %s" % ck.verify_push(a.host, token, a.job), file=sys.stderr)
+    elif a.push:
+        print("--push needs --job", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

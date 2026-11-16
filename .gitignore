@@ -1,0 +1,14 @@
+# Model weights land here when ultralytics downloads them. Never commit them.
+*.pt
+*.onnx
+*.safetensors
+__pycache__/
+*.py[cod]
+# Frames, if ever cached against a local CVAT.
+frames_cache/
+models/
+*.task
+# Test fixtures: dashcam frames, portraits, point clouds. Local only.
+fixtures/
+# Preview pictures the guided mode or --preview writes.
+previews/

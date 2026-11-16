@@ -1,0 +1,61 @@
+# Dependencies for auto-annotate.
+#
+#     pip install -r requirements.txt
+#
+# Floors rather than exact pins, because this gets run on other people's
+# machines and an exact pin turns a working install into a conflict. The
+# right-hand comment on each line gives the IMPORT name, which is often not
+# the package name, and the version actually measured here.
+#
+# Verified on Python 3.13.2, Windows 11, 2026-11-13.
+# test_geometry.py checks this file against the imports in the source, so a
+# dependency added later cannot go unrecorded.
+
+# ---------------------------------------------------------------------------
+# Needed by everything, including the offline test suite
+# ---------------------------------------------------------------------------
+numpy>=2.0                  # import numpy          measured 2.2.6
+opencv-python>=4.9          # import cv2            measured 5.0.0.93, as opencv-contrib-python
+pillow>=10.0                # import PIL            measured 12.2.0
+shapely>=2.0                # import shapely        measured 2.2.0, polygon outlines
+
+# ---------------------------------------------------------------------------
+# Needed to create a task or upload data, so by localcheck.py and
+# localcheck3d.py. cvatkit imports it lazily inside upload_task_data, which is
+# why the adapters keep working without it.
+# ---------------------------------------------------------------------------
+requests>=2.31              # import requests       measured 2.32.3
+
+# ---------------------------------------------------------------------------
+# seg: Cityscapes semantic and panoptic segmentation.
+# torch is the big one. If a CUDA build is wanted, install it from PyTorch's
+# own index FIRST and then run this file; the measured build was 2.6.0+cu124
+# and a plain `pip install torch` gives the CPU wheel instead.
+# ---------------------------------------------------------------------------
+torch>=2.4                  # import torch          measured 2.6.0+cu124
+transformers>=4.40          # import transformers   measured 5.22.2
+
+# ---------------------------------------------------------------------------
+# bbox and pose: YOLO detectors and keypoints.
+# huggingface_hub is used by resolve_weights to ask a repo which .pt it holds
+# rather than guessing at best.pt.
+# ---------------------------------------------------------------------------
+ultralytics>=8.3            # import ultralytics    measured 8.4.208
+huggingface_hub>=0.23       # import huggingface_hub  measured 2.4.0
+
+# ---------------------------------------------------------------------------
+# face and hand: MediaPipe landmarkers.
+# 1.x dropped the legacy mp.solutions API; this code uses the tasks API, so a
+# 1.x floor is deliberate rather than incidental.
+# ---------------------------------------------------------------------------
+mediapipe>=1.0              # import mediapipe      measured 1.2.3
+
+# ---------------------------------------------------------------------------
+# drivable and lane: TwinLiteNet as a .tflite flatbuffer
+# ---------------------------------------------------------------------------
+ai-edge-litert>=1.0         # import ai_edge_litert  measured 2.3.0
+
+# ---------------------------------------------------------------------------
+# cuboid3d: monocular 3D detection as ONNX
+# ---------------------------------------------------------------------------
+onnxruntime>=1.18           # import onnxruntime    measured 1.20.1
