@@ -828,9 +828,25 @@ def adapter_bbox(frames, label_map, a):
     # judges have no word for (rider, say, under a COCO judge) could never be
     # confirmed, so it would land in review whatever the box was like, and
     # under --min-agreement it would be deleted for the same non-reason.
-    vocab = (set.intersection(*[{to_bdd_name(fix(n)) for n in j.names.values()}
+    def job_name(raw):
+        """COCO name -> the name this job actually has a label for.
+
+        to_bdd_name renames some COCO classes to the BDD100K vocabulary, and
+        person -> pedestrian is the one that bites: a job whose label is called
+        "person" matched nothing, so every person was dropped and the "no label
+        for ..." note below never said so, because it was built from fix(n)
+        while the filter used to_bdd_name(fix(n)). Prefer the BDD name when the
+        job has it, fall back to the raw COCO name when the job has that instead.
+        """
+        mapped = to_bdd_name(raw)
+        if mapped in label_map:
+            return mapped
+        return raw if raw in label_map else mapped
+
+    vocab = (set.intersection(*[{job_name(fix(n)) for n in j.names.values()}
                                 for j in judges]) if judges else set())
-    unmapped = sorted({fix(n) for n in names.values()} - set(label_map))
+    unmapped = sorted({n for n in {fix(x) for x in names.values()}
+                       if job_name(n) not in label_map})
     if unmapped:
         print("note: this job has no label for %s - those detections are dropped"
               % ", ".join(unmapped), file=sys.stderr)
@@ -842,11 +858,11 @@ def adapter_bbox(frames, label_map, a):
         judge_boxes = []
         for j in judges:
             jr = j.predict(img, conf=a.conf, verbose=False)[0]
-            judge_boxes.append([(to_bdd_name(fix(j.names[int(b.cls)])),
+            judge_boxes.append([(job_name(fix(j.names[int(b.cls)])),
                                  [float(v) for v in b.xyxy[0]]) for b in jr.boxes])
         n = 0
         for b in res.boxes:
-            name = to_bdd_name(fix(names[int(b.cls)]))
+            name = job_name(fix(names[int(b.cls)]))
             if a.wanted and name not in a.wanted:
                 continue
             if name not in label_map:
@@ -1946,7 +1962,7 @@ def adapter_tracking(frames, label_map, a):
                 # inventing one would fabricate the very thing being measured.
                 no_id += 1
                 continue
-            name = to_bdd_name(fix(names[int(b.cls)]))
+            name = job_name(fix(names[int(b.cls)]))
             if a.wanted and name not in a.wanted:
                 continue
             if name not in label_map:
