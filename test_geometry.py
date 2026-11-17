@@ -2720,7 +2720,8 @@ class PoseHiddenJoints(unittest.TestCase):
         mod.YOLO = Yolo
         return mod
 
-    def _run(self, task, people, kp_conf=0.5, min_joints=5, ensemble=()):
+    def _run(self, task, people, kp_conf=0.5, min_joints=5, ensemble=(),
+             hidden="outside"):
         import contextlib
         import io
         import sys
@@ -2730,7 +2731,7 @@ class PoseHiddenJoints(unittest.TestCase):
                                   ensemble=list(ensemble), point_label="person",
                                   skeleton_label="person", conf=0.25, kp_tol=0.25,
                                   min_agreement=0.0, kp_conf=kp_conf,
-                                  min_joints=min_joints)
+                                  min_joints=min_joints, hidden=hidden)
         frames = [{"index": 0, "name": "stub.png", "width": 400, "height": 300,
                    "load": lambda: np.zeros((300, 400, 3), np.uint8)}]
         err = io.StringIO()
@@ -2774,6 +2775,33 @@ class PoseHiddenJoints(unittest.TestCase):
         skel, _ = self._run("skeleton", people)
         self.assertEqual([len(s["points"]) // 2 for s in pose],
                          [sum(not e["outside"] for e in s["elements"]) for s in skel])
+
+    def test_hidden_occluded_flags_the_joint_instead_of_dropping_it(self):
+        # The course guideline wants a joint that is hidden but still
+        # placeable recorded as COCO v=1 (occluded), which carries the
+        # estimated position, rather than v=0 (outside, not labelled). So the
+        # coordinates must be identical under both policies.
+        out = self._run("skeleton", [self._person()])[0][0]["elements"]
+        occ = self._run("skeleton", [self._person()],
+                        hidden="occluded")[0][0]["elements"]
+        low = sorted(self.HIDDEN)
+        self.assertEqual([j for j, e in enumerate(out) if e["outside"]], low)
+        self.assertEqual([j for j, e in enumerate(out) if e["occluded"]], [])
+        self.assertEqual([j for j, e in enumerate(occ) if e["occluded"]], low)
+        self.assertEqual([j for j, e in enumerate(occ) if e["outside"]], [])
+        self.assertEqual([e["points"] for e in out], [e["points"] for e in occ])
+
+    def test_a_joint_outside_the_picture_is_outside_under_either_policy(self):
+        # And is not dragged to the edge, which the guideline forbids.
+        xy, conf = self._person()
+        xy = np.array(xy, np.float32).copy()
+        xy[0] = (5000.0, 5000.0)
+        for policy in ("outside", "occluded"):
+            el = self._run("skeleton", [(xy, conf)],
+                           hidden=policy)[0][0]["elements"]
+            self.assertTrue(el[0]["outside"], policy)
+            self.assertFalse(el[0]["occluded"], policy)
+            self.assertEqual(el[0]["points"], [5000.0, 5000.0], policy)
 
     def test_judges_still_compare_all_17_joints(self):
         # judge_skeleton pairs joints by position, so it must get the full
@@ -3355,6 +3383,262 @@ class PreviewAndDataRule(unittest.TestCase):
             d = self._main_with_one_box(["--show"])
         shutil.rmtree(d, ignore_errors=True)
         self.assertEqual(shown, ["preview"])                # Esc after the first frame
+
+
+class AlignSublabels(unittest.TestCase):
+    """ck.align_sublabels: by name when the job uses our names, else by number.
+
+    Course task 409 numbers its 17 sublabels 1..17 and task 480 numbers its 50
+    face points 0..49, so the name lookup that used to be the only path finds
+    nothing on either of them.
+    """
+
+    def test_matching_names_win_and_their_order_does_not_matter(self):
+        subs = {"left_eye": 2, "nose": 1}
+        self.assertEqual(ck.align_sublabels(subs, ["nose", "left_eye"]),
+                         {"nose": 1, "left_eye": 2})
+
+    def test_numbered_sublabels_are_positional_sorted_as_numbers(self):
+        subs = {str(i): 100 + i for i in range(1, 18)}
+        got = ck.align_sublabels(subs, an.COCO17)
+        self.assertEqual(got["nose"], 101)
+        self.assertEqual(got["right_ankle"], 117)
+        # The trap this exists for: as text "10" sorts before "2", which puts
+        # the right wrist where the left eye belongs and nothing looks wrong.
+        self.assertEqual(got[an.COCO17[9]], 110)
+        self.assertEqual(got[an.COCO17[1]], 102)
+
+    def test_the_face_job_layout_maps_each_label_separately(self):
+        subs = {str(i): 500 + i for i in range(14, 22)}      # mattrai, 8 points
+        got = ck.align_sublabels(subs, sorted(an.FACE50["mattrai"], key=int))
+        self.assertEqual(got["14"], 514)
+        self.assertEqual(got["21"], 521)
+
+    def test_a_count_mismatch_is_refused_rather_than_guessed(self):
+        with self.assertRaises(ValueError):
+            ck.align_sublabels({"1": 1, "2": 2}, an.COCO17)
+
+    def test_names_that_are_neither_ours_nor_numbers_are_refused(self):
+        with self.assertRaises(ValueError):
+            ck.align_sublabels({"head": 1, "foot": 2}, ["nose", "left_eye"])
+
+
+class FaceSkeletonTable(unittest.TestCase):
+    """The measured face table, and what load_point_map refuses."""
+
+    def test_the_table_covers_fifty_points_numbered_without_a_gap(self):
+        pts = [int(p) for lab in an.FACE50.values() for p in lab]
+        self.assertEqual(sorted(pts), list(range(50)))
+        self.assertEqual(len(an.FACE50), 7)
+
+    def test_every_point_maps_to_a_distinct_landmark_in_range(self):
+        idx = [i for lab in an.FACE50.values() for i in lab.values()]
+        self.assertEqual(len(set(idx)), 50)
+        self.assertTrue(all(0 <= i < 478 for i in idx), sorted(idx)[-3:])
+
+    def _write(self, tmp, payload):
+        import json
+        import os
+        p = os.path.join(tmp, "map.json")
+        with open(p, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        return p
+
+    def test_a_point_map_file_with_a_named_point_is_refused(self):
+        # The point names ARE the numbers the job uses, so a word here means
+        # the file was written against some other taxonomy.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write(tmp, {"mattrai": {"inner_corner": 33}})
+            with self.assertRaises(SystemExit):
+                an.load_point_map(p)
+
+    def test_a_point_map_file_is_read_through_its_mapping_key(self):
+        # So the file the measurement script writes, which also carries its
+        # own provenance fields, can be passed straight to --point-map.
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write(tmp, {"mean_px": 6.9, "mapping": {"eye": {"0": 33}}})
+            self.assertEqual(an.load_point_map(p), {"eye": {"0": 33}})
+
+    def test_a_landmark_index_that_is_not_an_index_is_refused(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            p = self._write(tmp, {"eye": {"0": "33"}})
+            with self.assertRaises(SystemExit):
+                an.load_point_map(p)
+
+
+class AdaptersResolveTheirGlobals(unittest.TestCase):
+    """Every global name an adapter loads must exist at module level.
+
+    adapter_tracking called job_name, which was a closure inside
+    adapter_bbox. Python resolves that at RUN time, so the task raised
+    NameError the moment it reached a detection, and nothing noticed: the
+    tracking unit tests stub the adapter out, and the regression reported it
+    as a refusal next to a count rather than as a crash. Reading the
+    bytecode finds the whole class of mistake rather than this one instance.
+    """
+
+    @staticmethod
+    def _global_loads(code, out=None):
+        import dis
+        out = set() if out is None else out
+        for ins in dis.get_instructions(code):
+            if ins.opname == "LOAD_GLOBAL":
+                out.add(ins.argval)
+        for c in code.co_consts:                     # nested defs and lambdas
+            if hasattr(c, "co_consts"):
+                AdaptersResolveTheirGlobals._global_loads(c, out)
+        return out
+
+    def test_every_adapter_only_loads_globals_that_exist(self):
+        import builtins
+        missing = {}
+        for task, fn in sorted(an.ADAPTERS.items()):
+            bad = sorted(n for n in self._global_loads(fn.__code__)
+                         if not hasattr(an, n) and not hasattr(builtins, n))
+            if bad:
+                missing[task] = bad
+        self.assertEqual(missing, {},
+                         "an adapter names something that does not exist at "
+                         "module level, which is a NameError the first time "
+                         "that line runs")
+
+    def test_the_scan_would_notice_a_name_that_is_not_there(self):
+        # A check that cannot fail is not a check.
+        def stand_in():
+            return a_name_no_module_defines                  # noqa: F821
+        self.assertIn("a_name_no_module_defines",
+                      self._global_loads(stand_in.__code__))
+
+    def test_bbox_and_tracking_agree_on_the_label_a_class_maps_to(self):
+        labels = {"pedestrian": 1, "car": 2}
+        self.assertEqual(an.job_label_name("person", labels), "pedestrian")
+        self.assertEqual(an.job_label_name("car", labels), "car")
+        # A job that spells it the COCO way keeps the COCO name.
+        self.assertEqual(an.job_label_name("person", {"person": 1}), "person")
+        # And a class the job has no label for comes back mapped, so the
+        # caller's "not in label_map" test still rejects it.
+        self.assertEqual(an.job_label_name("person", {"car": 2}), "pedestrian")
+
+
+class FrameSelection(unittest.TestCase):
+    """--frames, for redoing a few frames of a job and nothing else."""
+
+    FRAMES = [{"index": i, "name": "f%02d.jpg" % i} for i in (0, 2, 13, 22, 29)]
+
+    def test_the_job_order_is_kept_whatever_order_was_asked_for(self):
+        got = an.frames_wanted(self.FRAMES, [13, 2])
+        self.assertEqual([f["index"] for f in got], [2, 13])
+
+    def test_asking_for_one_frame_gives_one_frame(self):
+        self.assertEqual([f["index"] for f in an.frames_wanted(self.FRAMES, [29])],
+                         [29])
+
+    def test_a_frame_the_job_does_not_have_stops_the_run(self):
+        # Running on nothing and reporting success is how a run gets believed.
+        with self.assertRaises(SystemExit):
+            an.frames_wanted(self.FRAMES, [2, 30])
+
+
+class ClearSelection(unittest.TestCase):
+    """What a clear would delete, decided away from the server.
+
+    This is the one function in the kit whose mistakes are unrecoverable, so
+    the rule lives apart from the request that sends it.
+    """
+
+    SHAPES = [
+        {"frame": 0, "source": "auto"},
+        {"frame": 2, "source": "file"},                      # course reference
+        {"frame": 13, "source": "file"},
+        {"frame": 18, "source": "auto"},
+        {"frame": 29, "source": "auto"},
+        {"frame": 29, "source": "manual"},                   # drawn by hand
+    ]
+
+    def test_without_frames_every_auto_shape_goes_and_nothing_else(self):
+        got = ck.auto_shapes_to_clear(self.SHAPES)
+        self.assertEqual([s["frame"] for s in got], [0, 18, 29])
+
+    def test_with_frames_only_those_frames_are_touched(self):
+        got = ck.auto_shapes_to_clear(self.SHAPES, [29])
+        self.assertEqual(got, [{"frame": 29, "source": "auto"}])
+
+    def test_imported_and_hand_drawn_shapes_are_never_selected(self):
+        for frames in (None, [2], [13], [29], [0, 2, 13, 18, 29]):
+            got = ck.auto_shapes_to_clear(self.SHAPES, frames)
+            self.assertTrue(all(s["source"] == "auto" for s in got), frames)
+
+    def test_a_frame_with_nothing_of_ours_selects_nothing(self):
+        self.assertEqual(ck.auto_shapes_to_clear(self.SHAPES, [2, 13, 22]), [])
+
+
+class HeadCropBox(unittest.TestCase):
+    """head_box: the crop maths behind the faceskel second pass.
+
+    A crop that is off by a little still contains the face and costs nothing;
+    one that is clipped wrong, or that collapses when a single joint was seen,
+    silently returns no face and looks exactly like a frame with nobody in it.
+    """
+
+    def test_the_box_is_square_and_centred_on_the_joints(self):
+        x0, y0, x1, y1 = an.head_box([(100, 100), (140, 100), (120, 120)],
+                                     2.0, 640, 480)
+        self.assertAlmostEqual(x1 - x0, 80.0)
+        self.assertAlmostEqual(y1 - y0, 80.0)
+        self.assertAlmostEqual((x0 + x1) / 2, 120.0)
+        self.assertAlmostEqual((y0 + y1) / 2, 110.0)
+
+    def test_the_wider_axis_sets_the_side(self):
+        # Spans above the 64 px floor, so the margin is what decides.
+        x0, _, x1, _ = an.head_box([(100, 250), (200, 250)], 1.0, 640, 480)
+        self.assertAlmostEqual(x1 - x0, 100.0)
+
+    def test_a_head_at_the_edge_is_clipped_and_not_shifted_inward(self):
+        x0, y0, x1, y1 = an.head_box([(10, 10), (50, 10)], 3.0, 640, 480)
+        self.assertEqual((x0, y0), (0.0, 0.0))
+        self.assertAlmostEqual(x1, 90.0)                     # centre 30 + 60
+        self.assertAlmostEqual(y1, 70.0)                     # centre 10 + 60
+
+    def test_one_joint_seen_still_gives_a_usable_box(self):
+        x0, y0, x1, y1 = an.head_box([(300, 200)], 2.2, 640, 480)
+        self.assertAlmostEqual(x1 - x0, 64.0)
+        self.assertAlmostEqual(y1 - y0, 64.0)
+
+    def test_eye_roll_reads_a_level_face_as_zero_and_folds_a_half_turn(self):
+        self.assertAlmostEqual(an.eye_roll((100, 50), (140, 50)), 0.0)
+        # Which eye is which must not change the answer.
+        self.assertAlmostEqual(an.eye_roll((140, 50), (100, 50)), 0.0)
+        self.assertAlmostEqual(an.eye_roll((100, 50), (140, 90)), 45.0)
+        self.assertAlmostEqual(an.eye_roll((140, 90), (100, 50)), 45.0)
+
+    def test_eye_roll_reads_a_face_lying_on_its_side_as_a_quarter_turn(self):
+        self.assertAlmostEqual(abs(an.eye_roll((100, 50), (100, 150))), 90.0)
+        self.assertAlmostEqual(an.eye_roll((100, 50), (100, 50)), 0.0)
+
+    def test_the_rotation_used_for_a_tilted_crop_inverts_exactly(self):
+        # The crop pass maps landmarks back through invertAffineTransform
+        # rather than through a second copy of the trigonometry, so what
+        # matters is that the round trip returns the point it started from.
+        import cv2
+        for angle in (-90.0, -37.5, 15.0, 90.0):
+            M = cv2.getRotationMatrix2D((128.0, 96.0), angle, 1.0)
+            inv = cv2.invertAffineTransform(M)
+            for x, y in ((0.0, 0.0), (255.0, 191.0), (64.0, 170.0)):
+                xr = M[0, 0] * x + M[0, 1] * y + M[0, 2]
+                yr = M[1, 0] * x + M[1, 1] * y + M[1, 2]
+                self.assertAlmostEqual(inv[0, 0] * xr + inv[0, 1] * yr + inv[0, 2],
+                                       x, places=4)
+                self.assertAlmostEqual(inv[1, 0] * xr + inv[1, 1] * yr + inv[1, 2],
+                                       y, places=4)
+
+    def test_the_box_never_leaves_the_frame(self):
+        for pts in ([(5, 5)], [(635, 475)], [(0, 0), (639, 479)]):
+            x0, y0, x1, y1 = an.head_box(pts, 2.2, 640, 480)
+            self.assertTrue(0 <= x0 < x1 <= 640, pts)
+            self.assertTrue(0 <= y0 < y1 <= 480, pts)
 
 
 if __name__ == "__main__":

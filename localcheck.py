@@ -61,6 +61,15 @@ def main():
     p.add_argument("--skeleton-label", default="person")
     p.add_argument("--kp-conf", type=float, default=0.5)
     p.add_argument("--min-joints", type=int, default=an.DEFAULT_MIN_JOINTS)
+    p.add_argument("--hidden", choices=["outside", "occluded"],
+                   default="outside")
+    p.add_argument("--face-conf", type=float, default=an.DEFAULT_FACE_CONF)
+    p.add_argument("--face-upscale", type=int, default=1)
+    p.add_argument("--head-crop", action="store_true")
+    p.add_argument("--head-model", default="yolo11n-pose.pt")
+    p.add_argument("--head-margin", type=float, default=2.2)
+    p.add_argument("--point-table", type=an.load_point_map, default=an.FACE50,
+                   metavar="FILE")
     p.add_argument("--host", default="http://localhost:8080")
     p.add_argument("--user", help="CVAT username; prompted for if omitted")
     p.add_argument("--name", help="task name; generated if omitted")

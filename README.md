@@ -8,6 +8,8 @@ python annotate.py                                            # guided: asks ins
 python annotate.py --tasks                                    # what each task routes to
 python annotate.py --task seg  --job 1020 --user <MSSV> --push --ignore-bottom 0.12
 python annotate.py --task pose --job <id> --user <MSSV> --push --point-label person
+python annotate.py --task skeleton --job 1655 --user <MSSV> --skeleton-label person_vf17 --skip-annotated --hidden occluded --push
+python annotate.py --task faceskel --job 2007 --user <MSSV> --skip-annotated --head-crop --push
 python annotate.py --task seg  --images ./frames --stats      # offline, no CVAT
 python annotate.py --task seg  --job 1020 --user <MSSV> --push --dry-run
 python -m unittest test_geometry                              # offline tests, no network
@@ -96,11 +98,12 @@ Run `--tasks` for the live table. Status means:
 | `tracking` | yolo11n.pt + ByteTrack | **pushed to a local CVAT and verified by export**; 10 identities over 20 frames, ordered-vs-shuffled control passes |
 | `skeleton` | yolo11x-pose.pt | **pushed to a local CVAT and seen rendered**; 2 figures over 4 images, 71% of joints visible, 0 on a negative control |
 | `segmask` | same model as `seg` | **pushed to a local CVAT and decoded back by CVAT's own code**; 86 masks over 3 images, 15 classes |
+| `faceskel` | mediapipe face_landmarker | the week-2 face job's 7 region skeletons, 50 numbered points; the landmark behind each point measured against that job's own reference shapes, 6.9 px mean; 14 skeletons over 4 images, 0 on a negative control |
 
-Eight tasks produce **shapes**; `tracking` produces **tracks**, which are a different array of
+Nine tasks produce **shapes**; `tracking` produces **tracks**, which are a different array of
 the same payload. The offline regression is
 `seg 162 | drivable 3 | lane 8 | bbox 40 | face 2 | hand 4 | pose 2 | cuboid3d 4 | tracking 10 |
-skeleton 2 | segmask 87`.
+skeleton 2 | segmask 87 | faceskel 14`.
 A change in any of those numbers is something to investigate, not something to write down as
 the new expectation.
 
@@ -110,6 +113,87 @@ in the notes were wrong (`lane` needs `--lane-label`, `face` and `hand` need `--
 `cuboid3d` needs `--ignore-bottom 0.10`, and `bbox 40` is `yolo11n`, not `yolo11s`, which gives
 52). The fixtures live in `fixtures/` for the same reason — they used to sit in a per-session
 scratchpad that is deleted between sessions.
+
+## The two week-2 course jobs, and what they broke
+
+| job | labels | task | why not the obvious one |
+|---|---|---|---|
+| 1655 (task 409), 30 frames | one `person_vf17`, type skeleton, 17 sublabels named `1`..`17` | `skeleton --skeleton-label person_vf17` | `pose` writes a points shape and this job has no points label |
+| 2007 (task 480), 30 frames | seven skeletons — `longmaytrai`, `longmayphai`, `songmui`, `mattrai`, `matphai`, `moingoai`, `moitrong` — 50 points numbered `0`..`49` | `faceskel` | `face` writes one 478-point cloud into a points label this job does not have |
+
+Four things had to change, and three of them were defects rather than missing features.
+
+**The skeleton push had never bound a sublabel id.** `adapter_skeleton` reads `a.joint_ids`
+through `getattr` and falls back to placeholders `10000+i` for offline runs. Nothing in `main()`
+ever set the real thing, so only `localcheck.py` — which creates its own task and does the
+lookup itself — had ever pushed a skeleton. A push to a real job would have sent element labels
+belonging to no job. `main()` now binds them through `cvatkit.align_sublabels` for any
+`--job` run, and a dry run says how many it bound.
+
+**Both jobs number their sublabels, so the lookup by name found nothing.** `align_sublabels`
+falls back to position, sorted as numbers rather than as text: `"10"` sorts before `"2"` and that
+alone would put a wrist where an eye belongs. That the order is COCO's was then measured, not
+assumed — see below.
+
+**The face job's point spec did not exist here.** `FACE50` now holds it, measured against the
+job's own imported reference shapes rather than read off a diagram, with `--point-map FILE` to
+replace it.
+
+**Both jobs already hold reference work.** Each carries 10 shapes with `source="file"` on frames
+1, 2, 7, 8, 13, 14, 19, 20, 25 and 26 — imported, not drawn by hand. `--skip-annotated` leaves
+those frames alone, so a run writes to the other 20 and nobody has to delete a second copy of
+anything.
+
+### What was measured, on the jobs' own reference shapes
+
+**The joint order is COCO's, and it is not left/right swapped.** yolo11x-pose against all 10
+reference skeletons: mean joint error 41.4 px under the identity mapping (sublabel *k* holds
+COCO joint *k-1*) against 156.5 px with the left/right pairs swapped, and the identity mapping
+was closer on 10 of 10. 41.4 px is 5.9% of the figure's own bounding-box diagonal. Corroborated
+twice over: the label's SVG template has the COCO topology (1 to 2 and 3, 2 to 4, 6 to 7 across
+the shoulders, 12 to 13 across the hips), and the course's own `COCO_KEYPOINTS.md` numbers the
+17 points in COCO order.
+
+**`--hidden occluded` is what the guideline asks for.** It wants `v=2` for a visible joint, `v=1`
+(`occluded`, position estimated) for one that is hidden but placeable, and `v=0` (`outside`) only
+for a point out of frame or not estimable — and it forbids dragging an out-of-frame point to the
+edge. The default stays `outside`, which is what every earlier run did; `--hidden occluded` keeps
+the model's estimate and flags it. Under both, a point the model placed outside the picture is
+now recorded `outside` at its original coordinates.
+
+**Face recall is the weak part, and `--head-crop` is what fixes it.** A face is present on all 10
+reference frames. mediapipe's own 0.5 floor finds 5 of them, 0.3 finds 7, 0.1 finds the same 7
+and fits them slightly worse, and a 2x upscale adds nothing at any floor. The 3 it never finds
+are not the smallest: a 56x55 px face is found and a 159x144 px one is not, so the misses are
+head pose rather than scale.
+
+`--head-crop` looks again inside a crop around each head a pose model locates, and turns that
+crop upright first when the eye line says the face is tilted. On the same 10 reference frames it
+takes recall from 7 to **10 of 10**. Measured per frame against the reference points: frame 7
+comes back at 2.58 px, better than the full-frame average; frame 8, which the crop alone could
+not find and only the rotation recovers, at 7.28 px; frame 2 at 32.95 px, which is a third of
+that face's width and is the one an annotator would redraw. A poor fit is not unique to the crop
+pass, though — frame 13 is found in the whole frame and still lands at 25.07 px. Crop-found faces
+are named in the run output, because they are the ones worth opening first.
+
+The pass is off by default: it can only ADD faces, never change one already found, and an added
+face is exactly the one that deserves a look. On the offline fixtures it changes nothing — still
+14 shapes, still 0 on the cats-and-dogs negative control and 0 on the raised fist, so a head box
+around something that is not a person does not invent a face.
+
+**The landmark behind each numbered face point.** For each of the 50 points, the mediapipe index
+with the smallest mean distance to the reference point across those 7 faces wins: 6.9 px mean,
+12.6 px worst, on faces 56-159 px wide. Three limits worth knowing. The runner-up index is
+usually within 1 px, because the mesh is dense enough that several vertices sit on one feature,
+so the choice is weakly determined; the nose bridge is the weakest region, where a per-frame
+nearest-vertex vote picks mediapipe's canonical bridge line (168, 197, 195, 4) and the mean picks
+two side vertices, separated by under 0.3 px of mean error; and the nearest vertex of all sits
+about 2 px from the reference point, so roughly 5 px of the 6.9 is the cost of using one fixed
+index per point rather than mediapipe missing the feature.
+
+**What none of this measures.** Neither job has been scored against its own grader, and the
+reference frames are the only ground truth here, so "6.9 px" and "41.4 px" describe agreement
+with 7 and 10 reference shapes, not accuracy on the 20 frames a run actually writes.
 
 ## Tracking, and the one detail that ruins it
 

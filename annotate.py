@@ -776,6 +776,28 @@ def to_bdd_name(n):
     return COCO_TO_BDD.get(n, n)
 
 
+def job_label_name(raw, label_map):
+    """COCO name -> the name this job actually has a label for. Pure.
+
+    to_bdd_name renames some COCO classes to the BDD100K vocabulary, and
+    person -> pedestrian is the one that bites: a job whose label is called
+    "person" matched nothing, so every person was dropped and the "no label
+    for ..." note never said so, because it was built from fix(n) while the
+    filter used to_bdd_name(fix(n)). Prefer the BDD name when the job has it,
+    fall back to the raw COCO name when the job has that instead.
+
+    This lived inside adapter_bbox as a closure over label_map until
+    2026-11-17, and adapter_tracking called it from outside that scope, so
+    the tracking task raised NameError the moment it ran. Nothing caught it
+    because the tracking unit tests stub the adapter out and the regression
+    reported it as a refusal rather than a crash.
+    """
+    mapped = to_bdd_name(raw)
+    if mapped in label_map:
+        return mapped
+    return raw if raw in label_map else mapped
+
+
 def iou(a, b):
     ax1, ay1, ax2, ay2 = a
     bx1, by1, bx2, by2 = b
@@ -829,19 +851,9 @@ def adapter_bbox(frames, label_map, a):
     # confirmed, so it would land in review whatever the box was like, and
     # under --min-agreement it would be deleted for the same non-reason.
     def job_name(raw):
-        """COCO name -> the name this job actually has a label for.
-
-        to_bdd_name renames some COCO classes to the BDD100K vocabulary, and
-        person -> pedestrian is the one that bites: a job whose label is called
-        "person" matched nothing, so every person was dropped and the "no label
-        for ..." note below never said so, because it was built from fix(n)
-        while the filter used to_bdd_name(fix(n)). Prefer the BDD name when the
-        job has it, fall back to the raw COCO name when the job has that instead.
-        """
-        mapped = to_bdd_name(raw)
-        if mapped in label_map:
-            return mapped
-        return raw if raw in label_map else mapped
+        # The rule itself is job_label_name, at module level, because
+        # adapter_tracking needs it too and a closure is invisible from there.
+        return job_label_name(raw, label_map)
 
     vocab = (set.intersection(*[{job_name(fix(n)) for n in j.names.values()}
                                 for j in judges]) if judges else set())
@@ -1198,6 +1210,15 @@ MEDIAPIPE_DEFAULT_CONF = 0.5
 # ADD a hand nothing already overlaps, scored for review.
 DEFAULT_HAND_CONF = 0.3
 
+# The face detection and presence floor for the faceskel task. Measured on the
+# ten reference frames of course job 2007, every one of which holds a face:
+# mediapipe's own 0.5 finds 5 of them, 0.3 finds 7, and 0.1 finds the same 7
+# while fitting them slightly worse. The three it never finds are not the
+# smallest faces (a 56x55 face is found and a 159x144 one is not), so the
+# misses look like pose rather than scale. The `face` task is untouched and
+# still runs at mediapipe's default.
+DEFAULT_FACE_CONF = 0.3
+
 
 def _mp_landmarker(kind, limit, min_conf=None):
     import mediapipe as mp
@@ -1205,7 +1226,16 @@ def _mp_landmarker(kind, limit, min_conf=None):
     from mediapipe.tasks.python import vision
     base = mp_python.BaseOptions(model_asset_path=ensure_mediapipe_model(kind))
     if kind == "face":
-        opts = vision.FaceLandmarkerOptions(base_options=base, num_faces=limit)
+        # Measured on the ten reference frames of course job 2007, where a
+        # face is present on every one: the default 0.5 finds 5, and 0.3
+        # finds 7. A 2x upscale added nothing at either floor, so the floor
+        # is what matters here, not the resolution.
+        kw = {}
+        if min_conf is not None:
+            kw = dict(min_face_detection_confidence=min_conf,
+                      min_face_presence_confidence=min_conf)
+        opts = vision.FaceLandmarkerOptions(base_options=base,
+                                            num_faces=limit, **kw)
         return mp, vision.FaceLandmarker.create_from_options(opts)
     if kind == "hand":
         kw = {}
@@ -1321,6 +1351,25 @@ def frames_track(frames):
         if hint in folder:
             return track
     return None
+
+
+def frames_wanted(frames, wanted):
+    """Keep only these frame numbers, in the job's own order. Pure.
+
+    --limit takes the first N, which is no use when the frames that need
+    redoing are 2 and 13 of thirty. A number the job does not have is an
+    error rather than a silent miss: asking for frame 30 of a 30-frame job
+    is a typo, and running on nothing while reporting success is how a run
+    gets believed.
+    """
+    have = {f["index"] for f in frames}
+    missing = sorted(set(wanted) - have)
+    if missing:
+        raise SystemExit("this job has no frame %s. It has %d frame(s), %s..%s"
+                         % (", ".join(str(m) for m in missing), len(frames),
+                            min(have, default="-"), max(have, default="-")))
+    keep = set(wanted)
+    return [f for f in frames if f["index"] in keep]
 
 
 def check_track(frames, spec, task_name, force):
@@ -1884,8 +1933,20 @@ def adapter_skeleton(frames, label_map, a):
                 for j, name in enumerate(COCO17):
                     x, y = float(person[j][0]), float(person[j][1])
                     missing = not visible[j]
+                    # A point the model placed outside the picture is absent
+                    # whatever its confidence says. The course guideline lists
+                    # a v=2 point outside the frame as a flag error and also
+                    # forbids dragging it to the edge, so the coordinates stay
+                    # and only the flag changes.
+                    off = not (0 <= x < f["width"] and 0 <= y < f["height"])
+                    hide = a.hidden == "occluded" and not off
                     elements.append(ck.skeleton_element(
-                        joint_ids[name], f["index"], x, y, outside=missing))
+                        joint_ids[name], f["index"], x, y,
+                        outside=(off or (missing and not hide)),
+                        occluded=(missing and hide)))
+                    # Counted on confidence alone, which is what --min-joints
+                    # was measured against (B18). Geometry decides the flags,
+                    # not whether the figure is worth keeping.
                     seen += 0 if missing else 1
                 if seen < a.min_joints:
                     dropped += 1
@@ -1906,9 +1967,308 @@ def adapter_skeleton(frames, label_map, a):
         print("  %d figure(s) had fewer than %d visible joints and were dropped"
               % (dropped, a.min_joints), file=sys.stderr)
     if shapes:
-        print("  %d joint(s) of %d marked outside, so %.0f%% were visible"
-              % (absent, len(shapes) * len(COCO17),
+        print("  %d joint(s) of %d marked %s, so %.0f%% were visible"
+              % (absent, len(shapes) * len(COCO17), a.hidden,
                  100.0 * (1 - absent / float(len(shapes) * len(COCO17)))),
+              file=sys.stderr)
+    return shapes, totals
+
+
+# The course's week-2 face job (task 480) does not want one 478-point cloud.
+# It carries SEVEN region skeletons whose points are numbered 0-49 in a single
+# sequence: 5 per eyebrow, 4 down the nose bridge, 8 per eye, 12 around the
+# outer lip and 8 around the inner lip.
+#
+# This table says which mediapipe landmark each numbered point is, and it was
+# MEASURED rather than read off a diagram. For each of the 50 points the index
+# with the smallest mean distance to the job's own ten imported reference
+# shapes wins; 7 of those 10 frames yield a face at --face-conf 0.3, so the
+# mean is over 7 faces. The winning index sits 6.9 px from the reference point
+# on average and 12.6 px away at worst, on faces 56-159 px wide, which makes
+# this a starting point for an annotator rather than a finished answer.
+#
+# Two caveats worth knowing before trusting a point. The runner-up index is
+# usually within 1 px of the winner, because the mesh is dense enough that
+# several vertices sit on the same feature; and the nose bridge is the weakest
+# of the seven, where a per-frame nearest-vertex vote picked mediapipe's
+# canonical bridge line (168, 197, 195, 4) while the mean picked two side
+# vertices, the two being separated by less than 0.3 px of mean error.
+#
+# --point-map FILE replaces the whole table for a job that numbers its points
+# some other way.
+FACE50 = {
+    "longmaytrai": {"0": 70, "1": 63, "2": 66, "3": 107, "4": 55},
+    "longmayphai": {"5": 336, "6": 296, "7": 282, "8": 283, "9": 276},
+    "songmui": {"10": 168, "11": 351, "12": 248, "13": 4},
+    "mattrai": {"14": 33, "15": 160, "16": 159, "17": 157, "18": 173,
+                "19": 154, "20": 145, "21": 163},
+    "matphai": {"22": 362, "23": 384, "24": 386, "25": 388, "26": 263,
+                "27": 390, "28": 374, "29": 380},
+    "moingoai": {"30": 61, "31": 74, "32": 37, "33": 0, "34": 267, "35": 272,
+                 "36": 375, "37": 321, "38": 314, "39": 17, "40": 84,
+                 "41": 91},
+    "moitrong": {"42": 77, "43": 178, "44": 13, "45": 402, "46": 307,
+                 "47": 403, "48": 15, "49": 179},
+}
+
+
+def load_point_map(path):
+    """A {label: {point name: landmark index}} table from a JSON file.
+
+    Checked here rather than at the first KeyError in the middle of a run:
+    the file is a hand-written mapping and a typo in it would otherwise put
+    an eyebrow point on a chin and say nothing.
+    """
+    with open(path, encoding="utf-8") as fh:
+        raw = json.load(fh)
+    table = raw.get("mapping", raw)
+    if not isinstance(table, dict) or not table:
+        raise SystemExit("%s holds no mapping" % path)
+    out = {}
+    for lab, pts in table.items():
+        if not isinstance(pts, dict) or not pts:
+            raise SystemExit("%s: label %r has no points" % (path, lab))
+        clean = {}
+        for name, idx in pts.items():
+            if not str(name).strip().isdigit():
+                raise SystemExit("%s: label %r has a point called %r, and the "
+                                 "point names must be the numbers the job uses"
+                                 % (path, lab, name))
+            if not isinstance(idx, int) or idx < 0:
+                raise SystemExit("%s: label %r point %r maps to %r, which is "
+                                 "not a landmark index" % (path, lab, name, idx))
+            clean[str(name)] = idx
+        out[str(lab)] = clean
+    return out
+
+
+def head_box(points, margin, width, height, floor=64.0):
+    """A square crop around a head, from whichever COCO head joints were seen.
+
+    Pure, which is the point: the clipping and the squaring are where a crop
+    goes wrong, and both are testable without a model. `points` are the nose,
+    eyes and ears the pose model placed, so their spread is roughly the width
+    of the face; `margin` turns that into a box with room for the chin and the
+    hair. The box is clipped to the frame and can therefore come back smaller
+    than `margin` asked for, or non-square at an edge.
+    """
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    cx, cy = (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0
+    side = max(max(xs) - min(xs), max(ys) - min(ys)) * float(margin)
+    half = max(side, float(floor)) / 2.0
+    return (max(0.0, cx - half), max(0.0, cy - half),
+            min(float(width), cx + half), min(float(height), cy + half))
+
+
+def eye_roll(left_eye, right_eye):
+    """Tilt of the eye line in degrees, in [-90, 90]. Pure.
+
+    Which eye is which does not matter, so the answer is folded into a half
+    turn: a line is as tilted as its reflection. 0 is level, +-90 is a face
+    lying on its side, which is what the reclining-driver frames are.
+    """
+    dx = float(right_eye[0]) - float(left_eye[0])
+    dy = float(right_eye[1]) - float(left_eye[1])
+    if dx == 0.0 and dy == 0.0:
+        return 0.0
+    ang = math.degrees(math.atan2(dy, dx))
+    while ang > 90.0:
+        ang -= 180.0
+    while ang < -90.0:
+        ang += 180.0
+    return ang
+
+
+def _head_boxes(img, model, a):
+    """(box, roll) for every head a pose model finds in one frame."""
+    res = model.predict(np.array(img)[:, :, ::-1], conf=a.conf, verbose=False)[0]
+    kp = res.keypoints
+    if kp is None or kp.xy is None:
+        return []
+    W, H = img.size
+    confs = kp.conf
+    out = []
+    for i, person in enumerate(kp.xy):
+        seen, eyes = [], {}
+        for j in range(5):                       # nose, both eyes, both ears
+            c = 1.0 if confs is None else float(confs[i][j])
+            x, y = float(person[j][0]), float(person[j][1])
+            if c >= a.kp_conf and 0 <= x < W and 0 <= y < H:
+                seen.append((x, y))
+                if j in (1, 2):
+                    eyes[j] = (x, y)
+        if seen:
+            roll = eye_roll(eyes[1], eyes[2]) if len(eyes) == 2 else 0.0
+            out.append((head_box(seen, a.head_margin, W, H), roll))
+    return out
+
+
+def _faces_in_crop(mp, det, img, box, roll=0.0, min_side=256.0, min_roll=15.0):
+    """Landmarks of any face inside one crop, in FULL-FRAME coordinates.
+
+    Three things happen here, in the order that matters.
+
+    The crop is enlarged until its short side reaches min_side, because a face
+    this detector missed is usually a small patch of a big frame.
+
+    A tilted crop is turned upright first. mediapipe's face detector expects
+    an upright face, and the frames it misses on this job are the reclining
+    ones. The rotation is done with cv2 so the way back is
+    invertAffineTransform rather than trigonometry written twice; the sign
+    convention is settled by TRYING it, since a wrong sign doubles the tilt
+    and finds nothing, which is exactly the signal to flip it.
+
+    Coordinates come back in the full frame either way: mediapipe normalises
+    to the image it was handed, so the crop's own size undoes the enlargement.
+    """
+    from PIL import Image
+    x0, y0, x1, y1 = (int(round(v)) for v in box)
+    if x1 - x0 < 8 or y1 - y0 < 8:
+        return []
+    crop = img.crop((x0, y0, x1, y1))
+    cw, ch = crop.size
+    scale = min(8.0, max(1.0, min_side / float(min(cw, ch))))
+    if scale > 1.0:
+        crop = crop.resize((int(cw * scale), int(ch * scale)), Image.LANCZOS)
+    arr = np.array(crop)
+    rw, rh = crop.size
+
+    def detect(image_arr):
+        res = det.detect(mp.Image(image_format=mp.ImageFormat.SRGB,
+                                  data=image_arr))
+        return getattr(res, "face_landmarks", None) or []
+
+    groups = detect(arr)
+    if groups:
+        return [[(x0 + lm.x * cw, y0 + lm.y * ch) for lm in g] for g in groups]
+    if abs(roll) < min_roll:
+        return []
+    for angle in (roll, -roll):
+        M = cv2.getRotationMatrix2D((rw / 2.0, rh / 2.0), angle, 1.0)
+        turned = cv2.warpAffine(arr, M, (rw, rh), flags=cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_REPLICATE)
+        groups = detect(turned)
+        if not groups:
+            continue
+        inv = cv2.invertAffineTransform(M)
+        out = []
+        for g in groups:
+            pts = []
+            for lm in g:
+                xr, yr = lm.x * rw, lm.y * rh
+                xc = inv[0, 0] * xr + inv[0, 1] * yr + inv[0, 2]
+                yc = inv[1, 0] * xr + inv[1, 1] * yr + inv[1, 2]
+                pts.append((x0 + xc / scale, y0 + yc / scale))
+            out.append(pts)
+        return out
+    return []
+
+
+def adapter_face_skeleton(frames, label_map, a):
+    """Facial landmarks as SEVERAL CVAT skeletons, one per face region.
+
+    WHY THIS IS NOT A FLAG ON face. `face` emits one points shape carrying all
+    478 landmarks. On a job whose labels are seven region skeletons that is the
+    wrong shape twice over: CVAT draws a cloud whose points belong to no
+    sublabel, and the export carries none of the point numbers the rubric
+    scores. Here each region becomes its own skeleton, its elements in the
+    job's own point order, so the export names every point.
+
+    WHICH LANDMARK IS WHICH comes from FACE50 or --point-map, measured against
+    the job's reference shapes; FACE50's comment holds the numbers and their
+    limits.
+
+    A point whose landmark lands outside the picture is marked outside, the
+    rule adapter_skeleton follows. Nothing else is flagged: mediapipe reports
+    no per-point visibility, so the far half of a profile face is placed with
+    the same confidence as the near half. That is the first thing to check
+    when reviewing one of these.
+    """
+    from PIL import Image
+    table = a.point_table
+    absent = [lab for lab in table if lab not in label_map]
+    if absent:
+        raise SystemExit(
+            "this job has no label(s) called %s. Labels here: %s. Pass "
+            "--point-map with a table for this job."
+            % (", ".join(repr(m) for m in sorted(absent)),
+               ", ".join(sorted(label_map))))
+    # Offline runs have no server and so no sublabel ids. Placeholders keep a
+    # dry run honest about geometry while being obviously not real; main()
+    # looks the ids up for any run against a job.
+    ids = getattr(a, "face_ids", None) or {
+        lab: {p: 20000 + i * 100 + k
+              for k, p in enumerate(sorted(pts, key=int))}
+        for i, (lab, pts) in enumerate(sorted(table.items()))}
+    mp, det = _mp_landmarker("face", a.max_subjects, a.face_conf)
+    head_model = None
+    if a.head_crop:
+        from ultralytics import YOLO
+        head_model = YOLO(resolve_weights(a.head_model, a.trust_weights))
+    shapes, totals = [], {}
+    faces = blank = rescued = 0
+    rescued_frames = []
+    for f in frames:
+        img = f["load"]()
+        W, H = f["width"], f["height"]
+        use = (img if a.face_upscale == 1 else
+               img.resize((W * a.face_upscale, H * a.face_upscale),
+                          Image.LANCZOS))
+        res = det.detect(mp.Image(image_format=mp.ImageFormat.SRGB,
+                                  data=np.array(use)))
+        groups = getattr(res, "face_landmarks", None) or []
+        faces_here = [[(lm.x * W, lm.y * H) for lm in g] for g in groups]
+        # SECOND PASS, and only where the first found nothing. A face this
+        # model misses is usually small or turned rather than absent, and it
+        # fills a head crop even when it is a scrap of the whole frame. The
+        # pose model is used only to say WHERE a head is; nothing it outputs
+        # reaches the shapes.
+        if not faces_here and head_model is not None:
+            for box, roll in _head_boxes(img, head_model, a):
+                found = _faces_in_crop(mp, det, img, box, roll)
+                if found:
+                    faces_here.append(found[0])
+                    rescued += 1
+                if len(faces_here) >= a.max_subjects:
+                    break
+            if faces_here:
+                rescued_frames.append(f["index"])
+        if not faces_here:
+            blank += 1
+        for pts in faces_here:
+            faces += 1
+            for lab in sorted(table):
+                elements = []
+                for p in sorted(table[lab], key=int):
+                    idx = table[lab][p]
+                    if idx >= len(pts):
+                        raise SystemExit(
+                            "the map wants landmark %d for %s point %s, but "
+                            "this model returns only %d landmarks"
+                            % (idx, lab, p, len(pts)))
+                    x, y = pts[idx]
+                    off = not (0 <= x < W and 0 <= y < H)
+                    elements.append(ck.skeleton_element(
+                        ids[lab][p], f["index"], x, y, outside=off))
+                shapes.append(ck.skeleton(label_map[lab], f["index"], elements))
+                totals[lab] = totals.get(lab, 0) + 1
+        print("  frame %3d  %-28s %3d face(s)%s"
+              % (f["index"], f["name"][-28:], len(faces_here),
+                 "  (from a head crop)"
+                 if f["index"] in rescued_frames else ""), file=sys.stderr)
+    if blank:
+        print("  %d frame(s) held no face at --face-conf %.2f, and nothing "
+              "was emitted for them" % (blank, a.face_conf), file=sys.stderr)
+    if rescued:
+        print("  %d face(s) on %d frame(s) came from the head-crop pass and "
+              "are the ones to review first: %s"
+              % (rescued, len(rescued_frames), rescued_frames),
+              file=sys.stderr)
+    if faces:
+        print("  %d face(s) became %d skeleton(s) across %d label(s), %d "
+              "point(s) each" % (faces, len(shapes), len(table),
+                                 sum(len(v) for v in table.values())),
               file=sys.stderr)
     return shapes, totals
 
@@ -1962,7 +2322,7 @@ def adapter_tracking(frames, label_map, a):
                 # inventing one would fabricate the very thing being measured.
                 no_id += 1
                 continue
-            name = job_name(fix(names[int(b.cls)]))
+            name = job_label_name(fix(names[int(b.cls)]), label_map)
             if a.wanted and name not in a.wanted:
                 continue
             if name not in label_map:
@@ -2019,6 +2379,7 @@ ADAPTERS = {"seg": adapter_seg, "bbox": adapter_bbox, "pose": adapter_pose,
             "drivable": adapter_drivable, "lane": adapter_lane,
             "cuboid3d": adapter_cuboid, "tracking": adapter_tracking,
             "skeleton": adapter_skeleton,
+            "faceskel": adapter_face_skeleton,
             # Same adapter: the model work is identical and only the emission
             # differs, so the two cannot drift apart. adapter_seg branches on
             # a.task, which means the verified polygon path is untouched.
@@ -2288,6 +2649,10 @@ def main(argv=None):
                         "rigid box cannot. Passing it to any other task prints a "
                         "warning and does nothing.")
     p.add_argument("--limit", type=int, help="only the first N frames")
+    p.add_argument("--frames", type=csv_list, default="", metavar="LIST",
+                   help="only these frame numbers, for redoing a few frames "
+                        "of a job without touching the rest. Applied before "
+                        "--limit, and after --skip-annotated")
     p.add_argument("--cache", metavar="DIR", help="keep frames; local hosts only unless overridden")
     p.add_argument("--quality", default="compressed", choices=["compressed", "original"])
     p.add_argument("--lane-label", help="lane: which of the 8 lane/ classes to assign")
@@ -2308,6 +2673,43 @@ def main(argv=None):
                         "and runs slower")
     p.add_argument("--skeleton-label", default="person", metavar="NAME",
                    help="skeleton: which job label the skeleton hangs on")
+    p.add_argument("--hidden", choices=["outside", "occluded"],
+                   default="outside",
+                   help="skeleton: how to record a joint the model could not "
+                        "see. outside exports as COCO v=0, not labelled. "
+                        "occluded exports as v=1, labelled but not visible, "
+                        "and keeps the model's estimate, which is what the "
+                        "course guideline asks for when a joint is hidden but "
+                        "can still be placed. Under either one a point the "
+                        "model put outside the picture is recorded outside")
+    p.add_argument("--point-map", metavar="FILE",
+                   help="faceskel: a JSON {label: {point: landmark index}} "
+                        "table, replacing the measured default in FACE50")
+    p.add_argument("--face-conf", type=float, default=DEFAULT_FACE_CONF,
+                   metavar="C",
+                   help="faceskel: mediapipe's detection and presence floor. "
+                        "See DEFAULT_FACE_CONF for the measurement")
+    p.add_argument("--face-upscale", type=int, default=1, metavar="N",
+                   help="faceskel: detect on a copy N times larger. Measured "
+                        "on the same frames, 2x found no extra face at any "
+                        "floor, so this is here to try, not to rely on")
+    p.add_argument("--head-crop", action="store_true",
+                   help="faceskel: where no face is found in the whole frame, "
+                        "look again inside a crop around each head a POSE "
+                        "model locates. Off by default because it can only "
+                        "add faces, and an added face is the one most worth "
+                        "reviewing; the run names the frames it came from")
+    p.add_argument("--head-model", default="yolo11n-pose.pt", metavar="WEIGHTS",
+                   help="faceskel: the pose model that locates a head for "
+                        "--head-crop. Only its nose, eye and ear joints are "
+                        "used, and none of its output reaches the shapes")
+    p.add_argument("--head-margin", type=float, default=2.2, metavar="F",
+                   help="faceskel: head crop side as a multiple of the spread "
+                        "of those joints, which is about the width of a face")
+    p.add_argument("--skip-annotated", action="store_true",
+                   help="skip frames that already hold a shape, tag or track, "
+                        "so imported reference work and anything drawn by "
+                        "hand do not end up under a second copy")
     p.add_argument("--kp-conf", type=float, default=0.5, metavar="C",
                    help="skeleton, pose: a joint scoring below this counts as "
                         "not seen. skeleton marks it outside and keeps its "
@@ -2351,6 +2753,12 @@ def main(argv=None):
                    help="ask step by step instead of taking flags; the same as "
                         "running with no arguments")
     p.add_argument("--clear", action="store_true", help="delete existing source=auto shapes first")
+    p.add_argument("--clear-frames", type=csv_list, default="", metavar="LIST",
+                   help="limit --clear to these frame numbers, so a run that "
+                        "went wrong on a few frames can be redone without "
+                        "throwing away the ones that came out right. "
+                        "Imported and hand-drawn shapes are never touched "
+                        "either way")
     p.add_argument("--yes", action="store_true", help="skip the --clear confirmation")
     p.add_argument("--push", action="store_true", help="write the shapes into the job")
     p.add_argument("--dry-run", action="store_true",
@@ -2374,6 +2782,8 @@ def main(argv=None):
     if refusal:
         raise SystemExit(refusal)
     resolve_options(a, spec)
+    if a.task == "faceskel":
+        a.point_table = load_point_map(a.point_map) if a.point_map else FACE50
 
     warning = ignore_bottom_warning(a.task, a.ignore_bottom)
     if warning:
@@ -2409,23 +2819,73 @@ def main(argv=None):
         else:
             print("job %d is %s, which suits %s"
                   % (a.job, dim, spec["shape"]), file=sys.stderr)
+        only = ([int(x) for x in a.clear_frames] if a.clear_frames else None)
         if a.clear and a.dry_run:
-            print("DRY RUN: would delete every source=auto shape already in "
-                  "job %d, and has not." % a.job, file=sys.stderr)
+            print("DRY RUN: would delete the source=auto shapes already in "
+                  "job %d%s, and has not."
+                  % (a.job, "" if only is None else " on frame(s) %s" % only),
+                  file=sys.stderr)
         elif a.clear:
             def ask(n_auto, n_manual):
                 if a.yes:
                     return True
                 return input("delete %d auto shapes from job %d? %d others stay. [y/N] "
                              % (n_auto, a.job, n_manual)).strip().lower() in ("y", "yes")
-            print("cleared %d" % ck.clear_auto_shapes(a.host, token, a.job, ask), file=sys.stderr)
+            print("cleared %d"
+                  % ck.clear_auto_shapes(a.host, token, a.job, ask, frames=only),
+                  file=sys.stderr)
             if not a.push:
                 return 0
         frames = ck.fetch_frames(a.host, token, a.job, a.quality, a.cache)
         label_map = ck.label_ids(a.host, token, a.job)
+        if a.skip_annotated:
+            busy = ck.annotated_frames(a.host, token, a.job)
+            keep = [f for f in frames if f["index"] not in busy]
+            print("--skip-annotated: %d of %d frames already hold an "
+                  "annotation, %d frame(s) left"
+                  % (len(frames) - len(keep), len(frames), len(keep)),
+                  file=sys.stderr)
+            frames = keep
+        # A skeleton's elements are bound to SUBLABEL ids, which only the
+        # server knows. Without this the adapters fall back to the
+        # placeholders they use offline, which belong to no job: CVAT either
+        # refuses the push or, worse, takes the wrong label.
+        if a.task == "skeleton":
+            _, subs = ck.skeleton_label_ids(a.host, token, a.job,
+                                            a.skeleton_label)
+            try:
+                a.joint_ids = ck.align_sublabels(subs, COCO17)
+            except ValueError as e:
+                raise SystemExit("job %d, label %r: %s"
+                                 % (a.job, a.skeleton_label, e))
+            print("label %r: %d joint(s) bound to this job's sublabels"
+                  % (a.skeleton_label, len(a.joint_ids)), file=sys.stderr)
+        if a.task == "faceskel":
+            a.face_ids = {}
+            for lab, pts in sorted(a.point_table.items()):
+                _, subs = ck.skeleton_label_ids(a.host, token, a.job, lab)
+                try:
+                    a.face_ids[lab] = ck.align_sublabels(subs,
+                                                         sorted(pts, key=int))
+                except ValueError as e:
+                    raise SystemExit("job %d, label %r: %s" % (a.job, lab, e))
+            print("%d label(s), %d point(s) bound to this job's sublabels"
+                  % (len(a.face_ids),
+                     sum(len(v) for v in a.face_ids.values())),
+                  file=sys.stderr)
     else:
         frames = ck.local_frames(a.images)
         label_map = {n: i for i, n in enumerate(CITYSCAPES19 + BDD_DET + BDD_AREA + BDD_LANE)}
+        if a.task == "faceskel":
+            # Offline there is no job to read labels from, so the point
+            # table's own label names stand in. The ids are positional and
+            # mean nothing to any server, which is the same deal as every
+            # other task's offline label_map.
+            label_map.update({lab: 90000 + i
+                              for i, lab in enumerate(sorted(a.point_table))})
+    if a.frames:
+        frames = frames_wanted(frames, [int(x) for x in a.frames])
+        print("--frames: %d frame(s) selected" % len(frames), file=sys.stderr)
     if a.limit:
         frames = frames[:a.limit]
 

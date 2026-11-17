@@ -448,6 +448,52 @@ def skeleton_label_ids(host, token, job_id, name):
                                          in res.get("results", [])))))
 
 
+def align_sublabels(subs, names):
+    """{wanted point name: sublabel id} for a skeleton label. Pure.
+
+    Two layouts turn up in real jobs and only the first was ever handled:
+
+      named     the sublabels are called nose, left_eye, ... and a lookup by
+                name is exact and order-free.
+      numbered  the sublabels are called 1..17 (course task 409) or 0..49
+                (task 480). A lookup by name finds nothing, so the mapping
+                can only be positional, and the numbers must then be sorted
+                AS NUMBERS: as text "10" sorts before "2", which quietly
+                turns a wrist into an eye.
+
+    Refuses rather than guessing when the job is neither. A skeleton whose
+    joints are in the wrong order still has every point on a real joint, so
+    nothing looks wrong on screen while OKS scores it near zero.
+    """
+    names = list(names)
+    if names and all(n in subs for n in names):
+        return {n: subs[n] for n in names}
+    numbered = bool(subs) and all(str(s).strip().isdigit() for s in subs)
+    if numbered and len(subs) == len(names):
+        order = sorted(subs, key=lambda s: int(str(s).strip()))
+        return {n: subs[order[i]] for i, n in enumerate(names)}
+    raise ValueError(
+        "cannot match %d wanted point(s) to %d sublabel(s). Wanted: %s. "
+        "The job has: %s"
+        % (len(names), len(subs), ", ".join(map(str, names)),
+           ", ".join(sorted(map(str, subs)))))
+
+
+def annotated_frames(host, token, job_id):
+    """Which frames of a job already hold an annotation.
+
+    Reference shapes the course imports (source="file") and work drawn by hand
+    look identical to a pre-annotation run, which happily writes a second copy
+    of every object on top and leaves someone to delete them by hand.
+    """
+    ann = get(host, "/api/jobs/%d/annotations" % job_id, token)
+    busy = {s["frame"] for s in ann.get("shapes") or [] if "frame" in s}
+    busy |= {t["frame"] for t in ann.get("tags") or [] if "frame" in t}
+    for tr in ann.get("tracks") or []:
+        busy |= {s["frame"] for s in tr.get("shapes") or [] if "frame" in s}
+    return busy
+
+
 def upload_task_files(host, token, task_id, paths):
     """Attach several files to a task in one request. CVAT infers 2d or 3d.
 
@@ -980,14 +1026,38 @@ def push_shapes(host, token, job_id, shapes):
     return len(shapes)
 
 
-def clear_auto_shapes(host, token, job_id, confirm_cb=None):
-    """Delete every shape whose source is 'auto'. Hand-drawn shapes are untouched."""
+def auto_shapes_to_clear(shapes, frames=None):
+    """Which shapes a clear would delete. Pure, because it decides a delete.
+
+    source="auto" is ours. source="manual" was drawn by a person and
+    source="file" was imported, which on the course jobs is the reference
+    work everyone is told to copy; neither is ever in the list.
+
+    `frames` narrows it to those frame indexes. A run that goes wrong on
+    three frames of thirty should not have to choose between keeping the
+    wrong ones and deleting the right ones with them.
+    """
+    keep = None if frames is None else set(frames)
+    return [sh for sh in shapes
+            if sh.get("source") == "auto"
+            and (keep is None or sh.get("frame") in keep)]
+
+
+def clear_auto_shapes(host, token, job_id, confirm_cb=None, frames=None):
+    """Delete shapes whose source is 'auto'. Imported and hand-drawn stay.
+
+    With `frames`, only those frames are touched; see auto_shapes_to_clear.
+    """
     ann = get(host, "/api/jobs/%d/annotations" % job_id, token)
     all_shapes = ann.get("shapes", [])
-    auto = [sh for sh in all_shapes if sh.get("source") == "auto"]
-    manual = len(all_shapes) - len(auto)
-    print("job %d holds %d shapes: %d source=auto, %d not auto"
-          % (job_id, len(all_shapes), len(auto), manual), file=sys.stderr)
+    auto = auto_shapes_to_clear(all_shapes, frames)
+    every_auto = len([s for s in all_shapes if s.get("source") == "auto"])
+    manual = len(all_shapes) - every_auto
+    print("job %d holds %d shapes: %d source=auto, %d not auto%s"
+          % (job_id, len(all_shapes), every_auto, manual,
+             "" if frames is None
+             else "; deleting the %d on frame(s) %s"
+                  % (len(auto), sorted(set(frames)))), file=sys.stderr)
     if not auto:
         return 0
     if confirm_cb and not confirm_cb(len(auto), manual):

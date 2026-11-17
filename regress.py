@@ -48,6 +48,12 @@ CASES = {
     # way). --kp-conf 0 --min-joints 0 gives 3 again.
     "pose":     ("mptest",    [], 2, 4),
     "face":     ("mptest",    ["--point-label", "person"], 2, 4),
+    # 14 = the same 2 faces as `face`, each written as the week-2 job's SEVEN
+    # region skeletons instead of one 478-point cloud. Offline the point
+    # table's own label names stand in for a job's labels. Zero on
+    # cats_and_dogs.jpg, and pointing_up.jpg also yields no face at
+    # --face-conf 0.3, which is the recall limit this task carries.
+    "faceskel": ("mptest",    [], 14, 4),
     # 2 -> 4 on 2026-11-16, investigated (B16): of the 5 hands visible in
     # these 4 images MediaPipe's default 0.5 found 2. The --hand-conf 0.3
     # pass adds the hand tucked under business-person's arm and the portrait's

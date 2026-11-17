@@ -39,6 +39,10 @@ NEEDS = {
     "face": (None, ("any", "points")),
     "hand": (None, ("any", "points")),
     "skeleton": (None, ("skeleton",)),
+    # Named rather than None: this task writes into the seven region labels
+    # its point table knows by name, so a job without them cannot take it and
+    # the guide should say so instead of offering it.
+    "faceskel": (sorted(an.FACE50), ("skeleton",)),
 }
 
 
