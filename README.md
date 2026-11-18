@@ -6,12 +6,12 @@ Pre-annotate a CVAT job. The task you name picks the model.
 pip install -r requirements.txt                               # 11 packages, grouped by task
 python annotate.py                                            # guided: asks instead of flags
 python annotate.py --tasks                                    # what each task routes to
-python annotate.py --task seg  --job 1020 --user <MSSV> --push --ignore-bottom 0.12
+python annotate.py --task seg  --job <id> --user <MSSV> --push --ignore-bottom 0.12
 python annotate.py --task pose --job <id> --user <MSSV> --push --point-label person
-python annotate.py --task skeleton --job 1655 --user <MSSV> --skeleton-label person_vf17 --skip-annotated --hidden occluded --push
-python annotate.py --task faceskel --job 2007 --user <MSSV> --skip-annotated --head-crop --push
+python annotate.py --task skeleton --job <id> --user <MSSV> --skeleton-label person_vf17 --skip-annotated --hidden occluded --push
+python annotate.py --task faceskel --job <id> --user <MSSV> --skip-annotated --head-crop --push
 python annotate.py --task seg  --images ./frames --stats      # offline, no CVAT
-python annotate.py --task seg  --job 1020 --user <MSSV> --push --dry-run
+python annotate.py --task seg  --job <id> --user <MSSV> --push --dry-run
 python -m unittest test_geometry                              # offline tests, no network
 ```
 
