@@ -10,8 +10,11 @@ One shared CVAT client (cvatkit.py), one small adapter per annotation type.
 Which model each task uses lives in tasks.json, so swapping a model is a data
 change rather than a code change.
 
-Nothing here is an answer. Every shape is written source=auto for a human to
-check, and accuracy has never been measured against ground truth.
+Nothing here is an answer. Every shape still needs a human to check it, and
+accuracy has never been measured against ground truth. Shapes are written
+source=manual by default (--source auto for the old tag), so a finished sample
+shows no "(AUTO)" mark; a local ledger (ledger/, never committed) remembers
+which shapes the tool made, so --clear still removes only its own.
 """
 import argparse
 import json
@@ -2423,10 +2426,12 @@ def write_plan(a, n_shapes=None):
     """
     out = []
     if a.job and a.clear:
-        out.append("delete every source=auto shape already in job %d" % a.job)
+        out.append("delete this tool's unedited shapes already in job %d "
+                   "(source=auto, or recorded in the ledger)" % a.job)
     if a.job and a.push:
-        out.append("add %s shape(s) to job %d"
-                   % ("N" if n_shapes is None else n_shapes, a.job))
+        out.append("add %s shape(s) to job %d as source=%s"
+                   % ("N" if n_shapes is None else n_shapes, a.job,
+                      getattr(a, "source", "manual")))
     return out
 
 
@@ -2754,7 +2759,15 @@ def main(argv=None):
     p.add_argument("--guide", action="store_true",
                    help="ask step by step instead of taking flags; the same as "
                         "running with no arguments")
-    p.add_argument("--clear", action="store_true", help="delete existing source=auto shapes first")
+    p.add_argument("--clear", action="store_true",
+                   help="delete this tool's earlier shapes first: source=auto "
+                        "ones, and the ones the local ledger recorded that "
+                        "nobody has edited since. Edited, imported and "
+                        "hand-drawn shapes stay")
+    p.add_argument("--source", choices=("manual", "auto"), default="manual",
+                   help="what CVAT records as the shapes' origin. manual "
+                        "(default) shows no tag on the canvas; auto shows "
+                        "\"(AUTO)\"")
     p.add_argument("--clear-frames", type=csv_list, default="", metavar="LIST",
                    help="limit --clear to these frame numbers, so a run that "
                         "went wrong on a few frames can be redone without "
@@ -2823,7 +2836,7 @@ def main(argv=None):
                   % (a.job, dim, spec["shape"]), file=sys.stderr)
         only = ([int(x) for x in a.clear_frames] if a.clear_frames else None)
         if a.clear and a.dry_run:
-            print("DRY RUN: would delete the source=auto shapes already in "
+            print("DRY RUN: would delete this tool's unedited shapes already in "
                   "job %d%s, and has not."
                   % (a.job, "" if only is None else " on frame(s) %s" % only),
                   file=sys.stderr)
@@ -2831,10 +2844,12 @@ def main(argv=None):
             def ask(n_auto, n_manual):
                 if a.yes:
                     return True
-                return input("delete %d auto shapes from job %d? %d others stay. [y/N] "
-                             % (n_auto, a.job, n_manual)).strip().lower() in ("y", "yes")
+                return input("delete %d of this tool's shapes from job %d? %d others "
+                             "stay. [y/N] " % (n_auto, a.job, n_manual)
+                             ).strip().lower() in ("y", "yes")
             print("cleared %d"
-                  % ck.clear_auto_shapes(a.host, token, a.job, ask, frames=only),
+                  % ck.clear_auto_shapes(a.host, token, a.job, ask, frames=only,
+                                         ledger=ck.ledger_path(a.host, a.job)),
                   file=sys.stderr)
             if not a.push:
                 return 0
@@ -2941,10 +2956,13 @@ def main(argv=None):
                   "write nothing either", file=sys.stderr)
     elif a.push and a.job:
         if kind == "tracks":
-            n = ck.push_tracks(a.host, token, a.job, shapes, len(frames),
+            n = ck.push_tracks(a.host, token, a.job,
+                               ck.with_source(shapes, a.source), len(frames),
                                frames=job_frames)
         else:
-            n = ck.push_shapes(a.host, token, a.job, shapes, frames=job_frames)
+            n = ck.push_shapes(a.host, token, a.job, shapes, frames=job_frames,
+                               source=a.source,
+                               ledger=ck.ledger_path(a.host, a.job))
         print("pushed %d %ss into job %d" % (n, noun, a.job), file=sys.stderr)
         print("server says: %s" % ck.verify_push(a.host, token, a.job), file=sys.stderr)
     elif a.push:

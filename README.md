@@ -20,6 +20,28 @@ It overrides `--push` and `--clear` rather than combining with them, so a dry ru
 change the server. A test reads `main()` and fails if either write path is ever moved
 outside that guard.
 
+**Shapes are written `source=manual`.** The jobs are samples that students learn from, so
+the canvas should not tag every object "(AUTO)". `--source auto` brings the tag back. A
+manual shape looks the same as hand work, so the tool can't use the source to find its
+own shapes. Instead, each push records the ids of the shapes it created, with a hash of
+how each one looked, in `ledger/<host>_job<N>.json`. The file holds ids, frame numbers
+and hashes only, and `.gitignore` keeps it out of the repo.
+
+`--clear` deletes this tool's shapes, which means:
+
+- every `source=auto` shape, from runs made before this change;
+- every shape the ledger recorded that **still looks the way it was pushed**.
+
+Some shapes are never deleted:
+
+- a recorded shape that someone has since moved, relabelled or re-flagged, which now
+  counts as the reviewer's work;
+- any shape the ledger doesn't know, whatever its source: imported references, hand
+  drawing, and shapes pushed from another machine or before the ledger existed.
+
+If the ledger is lost, `--clear` finds nothing of the tool's manual shapes, and those have
+to be removed in CVAT by hand.
+
 Six files, and the split matters:
 
 | file | what it is |
@@ -631,8 +653,8 @@ than left to be discovered later.
 | `tracks[]` | `tracking` | — |
 | `tags[]` | nothing | no image-level classification |
 
-Nothing here has been scored against ground truth, because none exists. Every shape is
-written `source=auto`, and correctness is still for a human to judge in CVAT.
+Nothing here has been scored against ground truth, because none exists. Correctness is
+still for a human to judge in CVAT.
 
 ## The two cuboid layouts
 

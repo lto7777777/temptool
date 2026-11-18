@@ -16,6 +16,7 @@ awkward facts it encodes were learned the hard way:
     data stays on the platform.
 """
 import getpass
+import hashlib
 import io as _io
 import json
 import os
@@ -1093,12 +1094,78 @@ def push_tracks(host, token, job_id, tracks, n_frames=None, frames=None):
     return len(tracks)
 
 
-def push_shapes(host, token, job_id, shapes, frames=None):
+def with_source(items, source):
+    """Copies of shapes or tracks with `source` set on each item and on every
+    nested element and tracked shape that carries one. The builders above
+    write "auto"; the push decides what the server records."""
+    def fix(obj):
+        obj = dict(obj)
+        if "source" in obj:
+            obj["source"] = source
+        for key in ("elements", "shapes"):
+            if isinstance(obj.get(key), list):
+                obj[key] = [fix(x) for x in obj[key]]
+        return obj
+    return [fix(x) for x in items]
+
+
+# --------------------------------------------------------------------------
+# push ledger: which shapes this tool wrote, once they say "manual"
+# --------------------------------------------------------------------------
+# A shape pushed as source=manual looks exactly like hand work, so --clear can
+# no longer find its own shapes by source. The ledger keeps, per job, the ids
+# the server gave the shapes this tool created, with a hash of how each one
+# looked straight after the push. Only ids, frame numbers and hashes are kept:
+# no points, no pictures, nothing that has to stay on the platform.
+
+LEDGER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ledger")
+
+
+def shape_fingerprint(s):
+    """Hash of what a shape IS: frame, label, type, points, flags and its
+    elements. Source, id and version are left out, so a relabel does not
+    count as an edit, and moving one point does."""
+    def r(pts):
+        return [round(float(v), 2) for v in pts or []]
+    els = sorted([e.get("label_id") or 0, r(e.get("points")), bool(e.get("occluded")),
+                  bool(e.get("outside"))] for e in s.get("elements") or [])
+    body = [s.get("frame"), s.get("label_id"), s.get("type"), r(s.get("points")),
+            bool(s.get("occluded")), bool(s.get("outside")),
+            round(float(s.get("rotation") or 0), 2), els]
+    return hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest()[:16]
+
+
+def ledger_path(host, job_id, root=None):
+    safe = "".join(c if c.isalnum() else "_" for c in host.split("://")[-1])
+    return os.path.join(root or LEDGER_DIR, "%s_job%d.json" % (safe, job_id))
+
+
+def load_ledger(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return {int(k): v for k, v in json.load(fh).items()}
+    except FileNotFoundError:
+        return {}
+
+
+def save_ledger(path, ledger):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump({str(k): v for k, v in sorted(ledger.items())}, fh, indent=0)
+    os.replace(tmp, path)
+
+
+def push_shapes(host, token, job_id, shapes, frames=None, source=None,
+                ledger=None):
     """Additive write, the same call the CVAT editor makes when you hit Save.
 
     `frames` is the job's full frame list from fetch_frames: shapes are
     validated as the adapters made them, then their frame indexes become the
-    job's CVAT frame numbers.
+    job's CVAT frame numbers. `source`, when given, is what the server records
+    instead of the builders' "auto" (annotate.py passes "manual", so a sample
+    shows no "(AUTO)" tag). With `ledger` (a path), the ids of the shapes this
+    push created are recorded there so a later --clear can find them.
     """
     if not shapes:
         return 0
@@ -1109,8 +1176,25 @@ def push_shapes(host, token, job_id, shapes, frames=None):
     except ValueError as e:
         raise SystemExit("refusing to push to job %d: %s. Nothing was sent."
                          % (job_id, e))
-    patch(host, "/api/jobs/%d/annotations?action=create" % job_id, token,
+    if source:
+        shapes = with_source(shapes, source)
+    url = "/api/jobs/%d/annotations" % job_id
+    before = ({s.get("id") for s in get(host, url, token).get("shapes", [])}
+              if ledger else set())
+    patch(host, url + "?action=create", token,
           {"shapes": shapes, "tags": [], "tracks": []})
+    if ledger:
+        made = [s for s in get(host, url, token).get("shapes", [])
+                if s.get("id") not in before]
+        if len(made) != len(shapes):
+            print("WARNING: pushed %d shape(s) but %d new one(s) appeared in job "
+                  "%d, and all %d are recorded as this tool's. Someone may have "
+                  "saved work at the same moment: check before using --clear."
+                  % (len(shapes), len(made), job_id, len(made)), file=sys.stderr)
+        book = load_ledger(ledger)
+        for s in made:
+            book[int(s["id"])] = {"frame": s.get("frame"), "fp": shape_fingerprint(s)}
+        save_ledger(ledger, book)
     return len(shapes)
 
 
@@ -1131,29 +1215,60 @@ def auto_shapes_to_clear(shapes, frames=None):
             and (keep is None or sh.get("frame") in keep)]
 
 
-def clear_auto_shapes(host, token, job_id, confirm_cb=None, frames=None):
-    """Delete shapes whose source is 'auto'. Imported and hand-drawn stay.
+def tool_shapes_to_clear(shapes, ledger, frames=None):
+    """Which shapes a clear would delete, and which of ours it keeps. Pure.
 
-    With `frames`, only those frames are touched; see auto_shapes_to_clear.
+    Ours are: every source="auto" shape (runs from before pushes went out as
+    manual), plus every shape the ledger says this tool created AND that
+    still looks exactly as it did after the push. A recorded shape someone
+    has since moved, relabelled or re-flagged is a reviewer's work now and is
+    kept. Shapes the ledger does not know are never selected, whatever their
+    source, so imported references and hand drawing stay.
+
+    Returns (delete, edited_kept). `frames` narrows both to those frames.
     """
+    keep = None if frames is None else set(frames)
+    delete, edited = [], []
+    for sh in shapes:
+        if keep is not None and sh.get("frame") not in keep:
+            continue
+        rec = ledger.get(sh.get("id"))
+        if sh.get("source") == "auto":
+            delete.append(sh)
+        elif rec is not None:
+            (delete if rec.get("fp") == shape_fingerprint(sh) else edited).append(sh)
+    return delete, edited
+
+
+def clear_auto_shapes(host, token, job_id, confirm_cb=None, frames=None,
+                      ledger=None):
+    """Delete this tool's shapes: source=auto ones, plus those the ledger file
+    at `ledger` recorded and nobody has edited since. Imported and hand-drawn
+    shapes stay. With `frames`, only those frames are touched.
+    """
+    book = load_ledger(ledger) if ledger else {}
     ann = get(host, "/api/jobs/%d/annotations" % job_id, token)
     all_shapes = ann.get("shapes", [])
-    auto = auto_shapes_to_clear(all_shapes, frames)
-    every_auto = len([s for s in all_shapes if s.get("source") == "auto"])
-    manual = len(all_shapes) - every_auto
-    print("job %d holds %d shapes: %d source=auto, %d not auto%s"
-          % (job_id, len(all_shapes), every_auto, manual,
-             "" if frames is None
-             else "; deleting the %d on frame(s) %s"
-                  % (len(auto), sorted(set(frames)))), file=sys.stderr)
-    if not auto:
+    ours, edited = tool_shapes_to_clear(all_shapes, book, frames)
+    others = len(all_shapes) - len(ours)
+    print("job %d holds %d shapes: %d from this tool and unedited, %d edited "
+          "since the push (kept), %d others%s"
+          % (job_id, len(all_shapes), len(ours), len(edited),
+             others - len(edited),
+             "" if frames is None else "; only frame(s) %s"
+             % sorted(set(frames))), file=sys.stderr)
+    if not ours:
         return 0
-    if confirm_cb and not confirm_cb(len(auto), manual):
+    if confirm_cb and not confirm_cb(len(ours), others):
         print("left alone", file=sys.stderr)
         return 0
     patch(host, "/api/jobs/%d/annotations?action=delete" % job_id, token,
-          {"shapes": auto, "tags": [], "tracks": []})
-    return len(auto)
+          {"shapes": ours, "tags": [], "tracks": []})
+    if ledger:
+        for s in ours:
+            book.pop(s.get("id"), None)
+        save_ledger(ledger, book)
+    return len(ours)
 
 
 def verify_push(host, token, job_id):

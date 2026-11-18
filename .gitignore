@@ -12,3 +12,5 @@ models/
 fixtures/
 # Preview pictures the guided mode or --preview writes.
 previews/
+# Push ledger: ids of the shapes this tool created, per job. Local only.
+ledger/

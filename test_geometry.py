@@ -3626,6 +3626,164 @@ class ClearSelection(unittest.TestCase):
         self.assertEqual(ck.auto_shapes_to_clear(self.SHAPES, [2, 13, 22]), [])
 
 
+class ManualSourceAndLedger(unittest.TestCase):
+    """Shapes go out as source=manual, so a sample shows no "(AUTO)" tag, and
+    a local ledger of the ids the push created is what lets --clear find its
+    own shapes again. The clear rule is unrecoverable when wrong, so every
+    branch of it is pinned here against a fake server."""
+
+    def skel(self, sid, frame, src, pts=(10.0, 20.0)):
+        return {"id": sid, "frame": frame, "label_id": 5, "type": "skeleton",
+                "points": [], "occluded": False, "outside": False,
+                "rotation": 0.0, "source": src, "elements": [
+                    {"id": sid * 10, "label_id": 51, "points": list(pts),
+                     "occluded": False, "outside": False, "source": src},
+                    {"id": sid * 10 + 1, "label_id": 52, "points": [30.0, 40.0],
+                     "occluded": True, "outside": False, "source": src}]}
+
+    def fake_server(self, shapes):
+        """get/patch over an in-memory job; create assigns new ids."""
+        import copy
+        state = {"shapes": [copy.deepcopy(s) for s in shapes], "next": 9000, "sent": []}
+
+        def get(host, path, token, binary=False):
+            return {"shapes": copy.deepcopy(state["shapes"])}
+
+        def patch(host, path, token, payload):
+            state["sent"].append((path, copy.deepcopy(payload)))
+            if "action=create" in path:
+                for s in payload["shapes"]:
+                    s = copy.deepcopy(s)
+                    s["id"] = state["next"]
+                    state["next"] += 1
+                    state["shapes"].append(s)
+            elif "action=delete" in path:
+                gone = {s["id"] for s in payload["shapes"]}
+                state["shapes"] = [s for s in state["shapes"] if s["id"] not in gone]
+            return {}
+        return state, get, patch
+
+    def test_with_source_reaches_elements_and_tracked_shapes_and_copies(self):
+        s = ck.skeleton(5, 0, [ck.skeleton_element(51, 0, 1, 2)])
+        t = ck.track(5, ck.close_track([ck.tracked_shape(0, "rectangle", [1, 1, 4, 4])], 3))
+        out = ck.with_source([s, t], "manual")
+        self.assertEqual(out[0]["source"], "manual")
+        self.assertEqual({e["source"] for e in out[0]["elements"]}, {"manual"})
+        self.assertEqual(out[1]["source"], "manual")
+        self.assertEqual(s["source"], "auto")                  # input untouched
+        self.assertEqual(s["elements"][0]["source"], "auto")
+
+    def test_fingerprint_ignores_origin_but_sees_any_edit(self):
+        a = self.skel(1, 3, "auto")
+        b = self.skel(2, 3, "manual")                          # other id, other source
+        self.assertEqual(ck.shape_fingerprint(a), ck.shape_fingerprint(b))
+        moved = self.skel(1, 3, "auto", pts=(10.0, 21.0))
+        self.assertNotEqual(ck.shape_fingerprint(a), ck.shape_fingerprint(moved))
+        flag = self.skel(1, 3, "auto")
+        flag["elements"][1]["occluded"] = False
+        self.assertNotEqual(ck.shape_fingerprint(a), ck.shape_fingerprint(flag))
+        relabel = self.skel(1, 3, "auto")
+        relabel["elements"][0]["label_id"] = 53
+        self.assertNotEqual(ck.shape_fingerprint(a), ck.shape_fingerprint(relabel))
+
+    def test_clear_rule_takes_auto_and_unedited_recorded_only(self):
+        ours, edited = self.skel(1, 0, "manual"), self.skel(2, 0, "manual")
+        ledger = {1: {"frame": 0, "fp": ck.shape_fingerprint(ours)},
+                  2: {"frame": 0, "fp": ck.shape_fingerprint(edited)}}
+        edited["elements"][0]["points"] = [11.0, 20.0]         # reviewer fixed it
+        shapes = [ours, edited, self.skel(3, 0, "file"), self.skel(4, 0, "manual"),
+                  self.skel(5, 7, "auto")]
+        delete, kept = ck.tool_shapes_to_clear(shapes, ledger)
+        self.assertEqual(sorted(s["id"] for s in delete), [1, 5])
+        self.assertEqual([s["id"] for s in kept], [2])
+        delete, kept = ck.tool_shapes_to_clear(shapes, ledger, frames=[7])
+        self.assertEqual(([s["id"] for s in delete], kept), ([5], []))
+        # without a ledger, manual and file shapes are never candidates
+        delete, _ = ck.tool_shapes_to_clear(shapes, {})
+        self.assertEqual([s["id"] for s in delete], [5])
+
+    def test_push_records_only_new_ids_and_sends_manual(self):
+        import tempfile
+        from unittest import mock
+        state, get, patch = self.fake_server([self.skel(1, 0, "file")])
+        new = [ck.skeleton(5, 0, [ck.skeleton_element(51, 0, 1, 2)]),
+               ck.skeleton(5, 1, [ck.skeleton_element(51, 1, 3, 4)])]
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(ck, "get", get), mock.patch.object(ck, "patch", patch):
+            path = ck.ledger_path("https://cvat.example", 1655, root=d)
+            self.assertEqual(ck.push_shapes("https://cvat.example", "t", 1655, new,
+                                            source="manual", ledger=path), 2)
+            book = ck.load_ledger(path)
+        sent = state["sent"][0][1]["shapes"]
+        self.assertEqual({s["source"] for s in sent}, {"manual"})
+        self.assertEqual({e["source"] for s in sent for e in s["elements"]}, {"manual"})
+        self.assertEqual(sorted(book), [9000, 9001])            # not the reference id 1
+        self.assertEqual({v["frame"] for v in book.values()}, {0, 1})
+
+    def test_push_without_a_ledger_keeps_the_old_behaviour(self):
+        from unittest import mock
+        state, get, patch = self.fake_server([])
+        calls = []
+        with mock.patch.object(ck, "get", lambda *a, **k: calls.append(a) or get(*a)), \
+                mock.patch.object(ck, "patch", patch):
+            ck.push_shapes("https://cvat.example", "t", 1,
+                           [ck.skeleton(5, 0, [ck.skeleton_element(51, 0, 1, 2)])])
+        self.assertEqual(calls, [])                            # no extra reads
+        self.assertEqual(state["sent"][0][1]["shapes"][0]["source"], "auto")
+
+    def test_push_then_clear_removes_only_our_unedited_shapes(self):
+        import tempfile
+        from unittest import mock
+        state, get, patch = self.fake_server([self.skel(1, 0, "file"),
+                                              self.skel(2, 1, "manual")])
+        new = [ck.skeleton(5, f, [ck.skeleton_element(51, f, f + 1, 2)])
+               for f in range(3)]
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(ck, "get", get), mock.patch.object(ck, "patch", patch):
+            path = ck.ledger_path("https://cvat.example", 7, root=d)
+            ck.push_shapes("https://cvat.example", "t", 7, new, source="manual",
+                           ledger=path)
+            fixed = next(s for s in state["shapes"] if s["id"] == 9001)
+            fixed["elements"][0]["points"] = [99.0, 99.0]      # the reviewer's edit
+            n = ck.clear_auto_shapes("https://cvat.example", "t", 7,
+                                     lambda a, b: True, ledger=path)
+            book = ck.load_ledger(path)
+        self.assertEqual(n, 2)
+        self.assertEqual(sorted(s["id"] for s in state["shapes"]), [1, 2, 9001])
+        self.assertEqual(sorted(book), [9001])                 # deleted ids pruned
+
+    def test_declining_the_clear_deletes_nothing_and_keeps_the_ledger(self):
+        import tempfile
+        from unittest import mock
+        state, get, patch = self.fake_server([])
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(ck, "get", get), mock.patch.object(ck, "patch", patch):
+            path = ck.ledger_path("https://cvat.example", 7, root=d)
+            ck.push_shapes("https://cvat.example", "t", 7,
+                           [ck.skeleton(5, 0, [ck.skeleton_element(51, 0, 1, 2)])],
+                           source="manual", ledger=path)
+            n = ck.clear_auto_shapes("https://cvat.example", "t", 7,
+                                     lambda a, b: False, ledger=path)
+            self.assertEqual((n, len(state["shapes"]), len(ck.load_ledger(path))),
+                             (0, 1, 1))
+
+    def test_the_cli_pushes_manual_by_default_and_wires_the_ledger(self):
+        src = open(an.__file__, encoding="utf-8").read()
+        self.assertRegex(src, r'"--source", choices=\("manual", "auto"\), default="manual"')
+        self.assertIn("source=a.source", src)
+        self.assertEqual(src.count("ledger=ck.ledger_path(a.host, a.job)"), 2)
+        import types
+        plan = an.write_plan(types.SimpleNamespace(job=7, push=True, clear=False), 4)
+        self.assertIn("source=manual", plan[0])
+
+    def test_the_ledger_never_reaches_git(self):
+        import os
+        ign = os.path.join(os.path.dirname(ck.__file__), ".gitignore")
+        if not os.path.exists(ign):
+            self.skipTest("no .gitignore beside the kit (not the repo copy)")
+        self.assertIn("ledger/", open(ign, encoding="utf-8").read().split())
+
+
 class HeadCropBox(unittest.TestCase):
     """head_box: the crop maths behind the faceskel second pass.
 
@@ -3805,11 +3963,16 @@ class JobFrameNumbers(unittest.TestCase):
         def adapter(fr, label_map, a):
             seen.extend(f["number"] for f in fr)
             return [ck.rectangle(label_map["car"], f["index"], 1, 1, 4, 4) for f in fr], {}
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
         with mock.patch.object(an.ck, "token_for", lambda h, u: "t"), \
                 mock.patch.object(an.ck, "job_dimension", lambda h, t, j: "2d"), \
                 mock.patch.object(an.ck, "fetch_frames", lambda *a, **k: frames), \
                 mock.patch.object(an.ck, "label_ids", lambda h, t, j: {"car": 5}), \
                 mock.patch.object(an.ck, "annotated_frames", lambda h, t, j: {31}), \
+                mock.patch.object(an.ck, "get", lambda *a, **k: {"shapes": []}), \
+                mock.patch.object(an.ck, "LEDGER_DIR", tmp.name), \
                 mock.patch.object(an.ck, "patch", lambda h, p, t, payload: posted.append(payload)), \
                 mock.patch.object(an.ck, "verify_push", lambda h, t, j: "ok"), \
                 mock.patch.dict(an.ADAPTERS, {"bbox": adapter}), \
@@ -3818,6 +3981,7 @@ class JobFrameNumbers(unittest.TestCase):
                      "--model", "yolo11n.pt", "--ensemble", "", "--skip-annotated", "--push"])
         self.assertEqual(seen, [30, 32, 33])                       # 31 holds reference work
         self.assertEqual([s["frame"] for s in posted[0]["shapes"]], [30, 32, 33])
+        self.assertEqual({s["source"] for s in posted[0]["shapes"]}, {"manual"})
 
     def test_main_pushes_tracks_to_the_right_frames(self):
         import contextlib
@@ -3840,6 +4004,7 @@ class JobFrameNumbers(unittest.TestCase):
             an.main(["--task", "tracking", "--job", "1819", "--host", "http://localhost:8080",
                      "--model", "yolo11n.pt", "--push"])
         track = posted[0]["tracks"][0]
+        self.assertEqual(track["source"], "manual")
         self.assertEqual(track["frame"], 30)
         self.assertEqual([s["frame"] for s in track["shapes"]], [30, 31, 32])  # 32: outside
 
