@@ -2235,7 +2235,7 @@ def adapter_face_skeleton(frames, label_map, a):
                 if len(faces_here) >= a.max_subjects:
                     break
             if faces_here:
-                rescued_frames.append(f["index"])
+                rescued_frames.append(ck.frame_number(f))
         if not faces_here:
             blank += 1
         for pts in faces_here:
@@ -2258,7 +2258,7 @@ def adapter_face_skeleton(frames, label_map, a):
         print("  frame %3d  %-28s %3d face(s)%s"
               % (ck.frame_number(f), f["name"][-28:], len(faces_here),
                  "  (from a head crop)"
-                 if f["index"] in rescued_frames else ""), file=sys.stderr)
+                 if ck.frame_number(f) in rescued_frames else ""), file=sys.stderr)
     if blank:
         print("  %d frame(s) held no face at --face-conf %.2f, and nothing "
               "was emitted for them" % (blank, a.face_conf), file=sys.stderr)
