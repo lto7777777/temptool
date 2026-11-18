@@ -173,27 +173,97 @@ def enforce_data_policy(host, cache, out, allow_copy, preview=None):
 # frames
 # --------------------------------------------------------------------------
 
+def job_frame_numbers(meta):
+    """The CVAT frame number of each frame a job's data/meta lists, in order. Pure.
+
+    CVAT numbers frames across the whole TASK, so a job that is not the first
+    part of its task does not start at 0. Measured on the course server,
+    2026-11-18: job 1819 is frames 30-59 of task 442; asking it for frame 0
+    answers 400 "Incorrect requested frame number: 0", frame 30 answers with
+    the image, and its reference shapes sit on frames 31-56. A ground-truth
+    job lists only its included_frames, and a "step=N" frame filter spaces
+    the frames N apart.
+    """
+    n = len(meta.get("frames") or [])
+    included = meta.get("included_frames")
+    if included:
+        return [int(x) for x in included][:n]
+    start = int(meta.get("start_frame") or 0)
+    step = 1
+    rule = (meta.get("frame_filter") or "").strip()
+    if rule.startswith("step="):
+        try:
+            step = max(int(rule.split("=", 1)[1]), 1)
+        except ValueError:
+            step = 1
+    return [start + i * step for i in range(n)]
+
+
 def fetch_frames(host, token, job_id, quality="compressed", cache_dir=None):
-    """List a job's frames. Pixels load on demand and, by default, never hit disk."""
+    """List a job's frames. Pixels load on demand and, by default, never hit disk.
+
+    Each frame keeps a 0-based "index", which is what every adapter, the
+    tracker and the validators count in, and its CVAT frame "number", which is
+    what the server reads and writes. to_job_frames turns one into the other
+    on the way out. Frames the job marks deleted are left out.
+    """
     if cache_dir:
         os.makedirs(cache_dir, exist_ok=True)
     meta = get(host, "/api/jobs/%d/data/meta" % job_id, token)
+    deleted = {int(x) for x in meta.get("deleted_frames") or []}
     out = []
-    for i, f in enumerate(meta.get("frames", [])):
-        def loader(idx=i):
-            dest = os.path.join(cache_dir, "%04d.jpg" % idx) if cache_dir else None
+    for f, number in zip(meta.get("frames", []), job_frame_numbers(meta)):
+        if number in deleted:
+            continue
+        def loader(num=number):
+            dest = os.path.join(cache_dir, "%06d.jpg" % num) if cache_dir else None
             if dest and os.path.exists(dest):
                 return Image.open(dest).convert("RGB")
             blob = get(host,
                        "/api/jobs/%d/data?type=frame&quality=%s&number=%d"
-                       % (job_id, quality, idx), token, binary=True)
+                       % (job_id, quality, num), token, binary=True)
             if dest:
                 with open(dest, "wb") as fh:
                     fh.write(blob)
             return Image.open(_io.BytesIO(blob)).convert("RGB")
-        out.append({"index": i, "name": f["name"], "width": f["width"],
-                    "height": f["height"], "load": loader})
+        out.append({"index": len(out), "number": number, "name": f["name"],
+                    "width": f["width"], "height": f["height"], "load": loader})
     return out
+
+
+def frame_number(frame):
+    """The frame's number as CVAT shows it; a local image's is its index."""
+    return frame.get("number", frame["index"])
+
+
+def to_job_frames(items, frames):
+    """Shapes or tracks with every frame index turned into the job's CVAT frame
+    number. Pure: returns copies and leaves the input alone.
+
+    Covers a shape's own frame, a skeleton's elements, and a track's start
+    frame and every shape inside it. An index that is not one of the job's
+    frames is refused rather than guessed, because a guessed frame number is
+    a shape on somebody else's job.
+    """
+    fmap = {f["index"]: frame_number(f) for f in frames}
+
+    def num(i):
+        if i not in fmap:
+            raise ValueError("frame index %r is not one of this job's %d frames"
+                             % (i, len(fmap)))
+        return fmap[i]
+
+    def one(item):
+        c = dict(item)
+        if "frame" in c:
+            c["frame"] = num(c["frame"])
+        if c.get("elements"):
+            c["elements"] = [dict(e, frame=num(e["frame"])) if "frame" in e else dict(e)
+                             for e in c["elements"]]
+        if c.get("shapes"):
+            c["shapes"] = [one(s) for s in c["shapes"]]
+        return c
+    return [one(it) for it in items]
 
 
 def local_frames(image_dir):
@@ -624,6 +694,11 @@ def job_dimension(host, token, job_id):
     """
     try:
         job = get(host, "/api/jobs/%d" % job_id, token)
+        # The job record carries the dimension itself. Reading it from the
+        # task instead failed for every worker account: GET /api/tasks/<id>
+        # answers 403 to the worker role (course server, 2026-11-17/18).
+        if job.get("dimension"):
+            return job["dimension"]
         task_id = job.get("task_id")
         if task_id is None:
             return None
@@ -993,17 +1068,23 @@ def validate_tracks(tracks, n_frames=None):
     return len(tracks)
 
 
-def push_tracks(host, token, job_id, tracks, n_frames=None):
+def push_tracks(host, token, job_id, tracks, n_frames=None, frames=None):
     """Additive write of tracks. A separate call from push_shapes on purpose.
 
     A track is not a shape and does not go in the same array; the two are
     different fields of one payload, and confusing them produces a job where
     every object is a one-frame shape with no identity.
+
+    Validation runs on the 0-based frame indexes the tracker counts in, where
+    n_frames means what it says; only then does `frames` (the job's full list
+    from fetch_frames) turn them into the job's CVAT frame numbers.
     """
     if not tracks:
         return 0
     try:
         validate_tracks(tracks, n_frames)
+        if frames is not None:
+            tracks = to_job_frames(tracks, frames)
     except ValueError as e:
         raise SystemExit("refusing to push to job %d: %s. Nothing was sent."
                          % (job_id, e))
@@ -1012,12 +1093,19 @@ def push_tracks(host, token, job_id, tracks, n_frames=None):
     return len(tracks)
 
 
-def push_shapes(host, token, job_id, shapes):
-    """Additive write, the same call the CVAT editor makes when you hit Save."""
+def push_shapes(host, token, job_id, shapes, frames=None):
+    """Additive write, the same call the CVAT editor makes when you hit Save.
+
+    `frames` is the job's full frame list from fetch_frames: shapes are
+    validated as the adapters made them, then their frame indexes become the
+    job's CVAT frame numbers.
+    """
     if not shapes:
         return 0
     try:
         validate_shapes(shapes)
+        if frames is not None:
+            shapes = to_job_frames(shapes, frames)
     except ValueError as e:
         raise SystemExit("refusing to push to job %d: %s. Nothing was sent."
                          % (job_id, e))

@@ -723,7 +723,7 @@ def adapter_seg(frames, label_map, a):
         # rather than the road over the cars. See layer_by_area.
         layer_by_area(shapes[frame_start:])
         print("  frame %3d  %-28s %3d %s"
-              % (f["index"], f["name"][-28:], n,
+              % (ck.frame_number(f), f["name"][-28:], n,
                  "masks" if a.task == "segmask" else "polygons"),
               file=sys.stderr)
     if recover_judge is not None:
@@ -897,7 +897,7 @@ def adapter_bbox(frames, label_map, a):
             shapes.append(sh)
             totals[name] = totals.get(name, 0) + 1
             n += 1
-        print("  frame %3d  %-28s %3d boxes" % (f["index"], f["name"][-28:], n),
+        print("  frame %3d  %-28s %3d boxes" % (ck.frame_number(f), f["name"][-28:], n),
               file=sys.stderr)
     if judges:
         report_agreement(scores, rejected, a.min_agreement)
@@ -1037,7 +1037,7 @@ def adapter_pose(frames, label_map, a):
                 shapes.append(ck.points(label_map[target], f["index"], kept))
                 totals[target] = totals.get(target, 0) + 1
                 n += 1
-        print("  frame %3d  %-28s %3d skeletons" % (f["index"], f["name"][-28:], n),
+        print("  frame %3d  %-28s %3d skeletons" % (ck.frame_number(f), f["name"][-28:], n),
               file=sys.stderr)
     if dropped:
         print("  %d figure(s) had fewer than %d joints the model could see and were dropped"
@@ -1179,7 +1179,7 @@ def adapter_drivable(frames, label_map, a):
                 totals[name] = totals.get(name, 0) + 1
                 n += 1
         print("  frame %3d  %-28s %3d areas (%d region(s))"
-              % (f["index"], f["name"][-28:], n, max(n_cc - 1, 0)), file=sys.stderr)
+              % (ck.frame_number(f), f["name"][-28:], n, max(n_cc - 1, 0)), file=sys.stderr)
 
     if single_component:
         print("", file=sys.stderr)
@@ -1306,7 +1306,7 @@ def _mp_adapter(kind, frames, label_map, a, default_label, attr):
                 totals[target] = totals.get(target, 0) + 1
                 added += 1
                 n += 1
-        print("  frame %3d  %-28s %3d %s" % (f["index"], f["name"][-28:], n, kind),
+        print("  frame %3d  %-28s %3d %s" % (ck.frame_number(f), f["name"][-28:], n, kind),
               file=sys.stderr)
     if extra is not None:
         print("  %d hand(s) found only below MediaPipe's default %.1f (--hand-conf %.2f), "
@@ -1362,14 +1362,16 @@ def frames_wanted(frames, wanted):
     is a typo, and running on nothing while reporting success is how a run
     gets believed.
     """
-    have = {f["index"] for f in frames}
+    # Numbers as CVAT shows them: on a job that is the second part of its
+    # task those start at its first frame, not at 0.
+    have = {ck.frame_number(f) for f in frames}
     missing = sorted(set(wanted) - have)
     if missing:
         raise SystemExit("this job has no frame %s. It has %d frame(s), %s..%s"
                          % (", ".join(str(m) for m in missing), len(frames),
                             min(have, default="-"), max(have, default="-")))
     keep = set(wanted)
-    return [f for f in frames if f["index"] in keep]
+    return [f for f in frames if ck.frame_number(f) in keep]
 
 
 def check_track(frames, spec, task_name, force):
@@ -1478,7 +1480,7 @@ def adapter_lane(frames, label_map, a):
             shapes.append(ck.polyline(label_map[target], f["index"], pts))
             totals[target] = totals.get(target, 0) + 1
             n += 1
-        print("  frame %3d  %-28s %3d polylines" % (f["index"], f["name"][-28:], n),
+        print("  frame %3d  %-28s %3d polylines" % (ck.frame_number(f), f["name"][-28:], n),
               file=sys.stderr)
     if shapes:
         print("", file=sys.stderr)
@@ -1783,7 +1785,7 @@ def adapter_cuboid(frames, label_map, a):
             shapes.append(shape)
             totals[name] = totals.get(name, 0) + 1
             n += 1
-        print("  frame %3d  %-28s %3d cuboids" % (f["index"], f["name"][-28:], n),
+        print("  frame %3d  %-28s %3d cuboids" % (ck.frame_number(f), f["name"][-28:], n),
               file=sys.stderr)
     print("dropped: %d under --conf, %d class with no BDD label, %d not projectable, "
           "%d wholly inside the ignored bottom band, %d projecting absurdly large"
@@ -1962,7 +1964,7 @@ def adapter_skeleton(frames, label_map, a):
                 totals[parent] = totals.get(parent, 0) + 1
                 n += 1
         print("  frame %3d  %-28s %3d skeleton(s)"
-              % (f["index"], f["name"][-28:], n), file=sys.stderr)
+              % (ck.frame_number(f), f["name"][-28:], n), file=sys.stderr)
     if dropped:
         print("  %d figure(s) had fewer than %d visible joints and were dropped"
               % (dropped, a.min_joints), file=sys.stderr)
@@ -2254,7 +2256,7 @@ def adapter_face_skeleton(frames, label_map, a):
                 shapes.append(ck.skeleton(label_map[lab], f["index"], elements))
                 totals[lab] = totals.get(lab, 0) + 1
         print("  frame %3d  %-28s %3d face(s)%s"
-              % (f["index"], f["name"][-28:], len(faces_here),
+              % (ck.frame_number(f), f["name"][-28:], len(faces_here),
                  "  (from a head crop)"
                  if f["index"] in rescued_frames else ""), file=sys.stderr)
     if blank:
@@ -2334,7 +2336,7 @@ def adapter_tracking(frames, label_map, a):
                 f["index"], "rectangle", [x1, y1, x2, y2]))
             n += 1
         print("  frame %3d  %-28s %3d tracked"
-              % (f["index"], f["name"][-28:], n), file=sys.stderr)
+              % (ck.frame_number(f), f["name"][-28:], n), file=sys.stderr)
 
     if no_id:
         print("  %d detection(s) carried no track id and were dropped" % no_id,
@@ -2837,10 +2839,14 @@ def main(argv=None):
             if not a.push:
                 return 0
         frames = ck.fetch_frames(a.host, token, a.job, a.quality, a.cache)
+        # Kept whole for the push, which turns frame indexes into this job's
+        # CVAT frame numbers however the list is narrowed below.
+        job_frames = frames
         label_map = ck.label_ids(a.host, token, a.job)
         if a.skip_annotated:
+            # annotated_frames answers in CVAT frame numbers.
             busy = ck.annotated_frames(a.host, token, a.job)
-            keep = [f for f in frames if f["index"] not in busy]
+            keep = [f for f in frames if ck.frame_number(f) not in busy]
             print("--skip-annotated: %d of %d frames already hold an "
                   "annotation, %d frame(s) left"
                   % (len(frames) - len(keep), len(frames), len(keep)),
@@ -2935,9 +2941,10 @@ def main(argv=None):
                   "write nothing either", file=sys.stderr)
     elif a.push and a.job:
         if kind == "tracks":
-            n = ck.push_tracks(a.host, token, a.job, shapes, len(frames))
+            n = ck.push_tracks(a.host, token, a.job, shapes, len(frames),
+                               frames=job_frames)
         else:
-            n = ck.push_shapes(a.host, token, a.job, shapes)
+            n = ck.push_shapes(a.host, token, a.job, shapes, frames=job_frames)
         print("pushed %d %ss into job %d" % (n, noun, a.job), file=sys.stderr)
         print("server says: %s" % ck.verify_push(a.host, token, a.job), file=sys.stderr)
     elif a.push:

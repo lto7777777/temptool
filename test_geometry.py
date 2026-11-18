@@ -3153,7 +3153,7 @@ class GuidedMode(unittest.TestCase):
                {"name": "body", "type": "skeleton"}])
 
     def _run(self, answers, frame="week1-seg/000001.jpg", labels=None, nframes=4,
-             cli_code=0):
+             cli_code=0, busy=(), start=None):
         import os
         from unittest import mock
         import guide
@@ -3173,11 +3173,15 @@ class GuidedMode(unittest.TestCase):
                 raise cli_code
             return cli_code
         frames = [{"index": i, "name": frame, "width": 10, "height": 10} for i in range(nframes)]
+        if start is not None:
+            for f in frames:
+                f["number"] = start + f["index"]
         with mock.patch.dict(os.environ, {}), \
                 mock.patch.object(guide.ck, "token_for", lambda h, u: "tok123"), \
                 mock.patch.object(guide.ck, "label_info",
                                   lambda h, t, j: self.LABELS if labels is None else labels), \
-                mock.patch.object(guide.ck, "fetch_frames", lambda h, t, j: frames):
+                mock.patch.object(guide.ck, "fetch_frames", lambda h, t, j: frames), \
+                mock.patch.object(guide.ck, "annotated_frames", lambda h, t, j: set(busy)):
             os.environ.pop("CVAT_TOKEN", None)
             code = guide.run(cli, ask=ask, out=said.append)
         return code, calls, "\n".join(said), envs
@@ -3208,6 +3212,53 @@ class GuidedMode(unittest.TestCase):
         offered = said.split("What should the tool annotate?")[1].split("choose")[0]
         self.assertNotIn("bbox", offered)
         self.assertIn("seg-track and bbox is a bbox task", said)
+
+    def test_frames_with_reference_shapes_are_left_alone_by_default(self):
+        # Course jobs carry reference shapes; preview and push must both skip them.
+        code, calls, said, _ = self._run(["2", "alice", "42", "", "1", "", "", "y", "n"],
+                                         busy={0, 1})
+        self.assertEqual(code, 0)
+        self.assertIn("2 of 4 frames already hold shapes", said)
+        self.assertIn("--skip-annotated", calls[0])
+        self.assertIn("--skip-annotated", calls[1])
+        self.assertIn("The 2 frame(s) that already hold shapes are left alone", said)
+        self.assertEqual(calls[0][calls[0].index("--limit") + 1], "2")   # min(3, 2 left)
+
+    def test_reference_frames_are_found_on_a_job_that_starts_at_frame_30(self):
+        # Job 1819 on the course server: frames 30-59, reference work on 31-56.
+        # Counting from 0 hid every one of them.
+        code, calls, said, _ = self._run(["2", "alice", "42", "", "1", "", "", "y", "n"],
+                                         busy={31, 99}, start=30)
+        self.assertIn("1 of 4 frames already hold shapes", said)
+        self.assertIn("--skip-annotated", calls[0])
+
+    def test_writing_over_them_is_possible_but_must_be_chosen(self):
+        _, calls, _, _ = self._run(["2", "alice", "42", "n", "1", "", "", "n", ""],
+                                   busy={0, 1})
+        self.assertNotIn("--skip-annotated", calls[0])
+
+    def test_a_fully_annotated_job_stops_before_running_anything(self):
+        code, calls, said, _ = self._run(["2", "alice", "42", ""], busy={0, 1, 2, 3})
+        self.assertEqual((code, calls), (0, []))
+        self.assertIn("nothing left to pre-annotate", said)
+
+    def test_body_pose_is_not_offered_for_face_region_skeletons(self):
+        # Job 1819: seven face-region skeleton labels; offering body pose
+        # there would only fail after the model had run.
+        import guide
+        face = [{"name": "eye_l", "type": "skeleton", "sublabels": [{"name": "1"}] * 6}]
+        ok, why = guide.fit("skeleton", {"track": None}, face, None)
+        self.assertFalse(ok)
+        self.assertIn("17-joint body skeleton", why)
+
+    def test_body_pose_is_offered_for_a_17_joint_skeleton(self):
+        import guide
+        body = [{"name": "person_vf17", "type": "skeleton",
+                 "sublabels": [{"name": n} for n in an.COCO17]},
+                {"name": "eye_l", "type": "skeleton", "sublabels": [{"name": "1"}] * 6}]
+        ok, _ = guide.fit("skeleton", {"track": None}, body, None)
+        self.assertTrue(ok)
+        self.assertEqual([l["name"] for l in guide.body_skeletons(body)], ["person_vf17"])
 
     def test_labels_without_a_type_count_as_any(self):
         # Older CVAT versions return label records with no "type" field.
@@ -3639,6 +3690,158 @@ class HeadCropBox(unittest.TestCase):
             x0, y0, x1, y1 = an.head_box(pts, 2.2, 640, 480)
             self.assertTrue(0 <= x0 < x1 <= 640, pts)
             self.assertTrue(0 <= y0 < y1 <= 480, pts)
+
+
+class JobFrameNumbers(unittest.TestCase):
+    """A job that is not the first part of its task does not start at frame 0.
+
+    Course server, 2026-11-18: job 1819 is frames 30-59 of task 442. Frame 0
+    answered 400 "Incorrect requested frame number: 0", frame 30 answered with
+    the image, and the job's 70 reference shapes sit on frames 31-56. The tool
+    counted every job from 0, so it could not read the job, could not see the
+    reference shapes, and would have pushed onto frames 0-29.
+    """
+
+    @staticmethod
+    def _frames(start, n):
+        return [{"index": i, "number": start + i, "name": "f%d" % i,
+                 "width": 8, "height": 6} for i in range(n)]
+
+    def test_numbers_start_at_the_jobs_first_frame(self):
+        meta = {"start_frame": 30, "frames": [{}] * 3}
+        self.assertEqual(ck.job_frame_numbers(meta), [30, 31, 32])
+        self.assertEqual(ck.job_frame_numbers({"frames": [{}] * 2}), [0, 1])
+
+    def test_a_step_filter_and_a_ground_truth_job(self):
+        self.assertEqual(ck.job_frame_numbers(
+            {"start_frame": 30, "frame_filter": "step=2", "frames": [{}] * 3}), [30, 32, 34])
+        self.assertEqual(ck.job_frame_numbers(
+            {"start_frame": 0, "included_frames": [5, 9, 12], "frames": [{}] * 3}), [5, 9, 12])
+
+    def test_fetch_asks_for_the_jobs_own_frame_numbers(self):
+        import io
+        from unittest import mock
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 6)).save(buf, "PNG")
+        asked = []
+        meta = {"start_frame": 30, "deleted_frames": [31],
+                "frames": [{"name": "a", "width": 8, "height": 6}] * 3}
+
+        def fake_get(host, path, token, binary=False):
+            if path.endswith("/data/meta"):
+                return meta
+            asked.append(path)
+            return buf.getvalue()
+        with mock.patch.object(ck, "get", fake_get):
+            frames = ck.fetch_frames("https://cvat.example", "t", 1819)
+            frames[0]["load"]()
+        self.assertEqual([(f["index"], f["number"]) for f in frames], [(0, 30), (1, 32)])
+        self.assertTrue(asked[0].endswith("number=30"), asked[0])
+
+    def test_shapes_elements_and_tracks_get_job_frame_numbers(self):
+        frames = self._frames(30, 3)
+        shapes = [ck.rectangle(5, 0, 1, 1, 4, 4),
+                  ck.skeleton(7, 2, [ck.skeleton_element(8, 2, 1.0, 1.0)])]
+        out = ck.to_job_frames(shapes, frames)
+        self.assertEqual([s["frame"] for s in out], [30, 32])
+        self.assertEqual(out[1]["elements"][0]["frame"], 32)
+        self.assertEqual(shapes[0]["frame"], 0)              # input left alone
+        t = ck.track(5, ck.close_track([ck.tracked_shape(0, "rectangle", [1, 1, 4, 4])], 3))
+        mapped = ck.to_job_frames([t], frames)[0]
+        self.assertEqual(mapped["frame"], 30)
+        self.assertEqual([s["frame"] for s in mapped["shapes"]], [30, 31])  # marker too
+
+    def test_an_unknown_frame_index_is_refused_not_guessed(self):
+        with self.assertRaises(ValueError):
+            ck.to_job_frames([ck.rectangle(5, 9, 1, 1, 4, 4)], self._frames(30, 3))
+
+    def test_local_frames_map_to_themselves(self):
+        local = [{"index": 0}, {"index": 1}]
+        self.assertEqual(ck.to_job_frames([ck.rectangle(5, 1, 1, 1, 4, 4)], local)[0]["frame"], 1)
+
+    def test_push_posts_job_frame_numbers(self):
+        from unittest import mock
+        sent = []
+        with mock.patch.object(ck, "patch", lambda h, p, t, payload: sent.append(payload)):
+            ck.push_shapes("https://cvat.example", "t", 1819,
+                           [ck.rectangle(5, 1, 1, 1, 4, 4)], frames=self._frames(30, 3))
+            t = ck.track(5, ck.close_track([ck.tracked_shape(0, "rectangle", [1, 1, 4, 4])], 3))
+            ck.push_tracks("https://cvat.example", "t", 1819, [t], 3, frames=self._frames(30, 3))
+        self.assertEqual(sent[0]["shapes"][0]["frame"], 31)
+        self.assertEqual([s["frame"] for s in sent[1]["tracks"][0]["shapes"]], [30, 31])
+
+    def test_the_dimension_comes_from_the_job_not_the_task(self):
+        import urllib.error
+        from unittest import mock
+        asked = []
+
+        def fake_get(host, path, token, binary=False):
+            asked.append(path)
+            if path.startswith("/api/tasks/"):
+                raise urllib.error.HTTPError(path, 403, "Forbidden", {}, None)
+            return {"id": 1819, "task_id": 442, "dimension": "2d"}
+        with mock.patch.object(ck, "get", fake_get):
+            self.assertEqual(ck.job_dimension("https://cvat.example", "t", 1819), "2d")
+        self.assertEqual(asked, ["/api/jobs/1819"])
+
+    def test_frames_selector_takes_the_numbers_cvat_shows(self):
+        import contextlib
+        import io
+        frames = self._frames(30, 4)
+        self.assertEqual([f["number"] for f in an.frames_wanted(frames, [31, 33])], [31, 33])
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as e:
+                an.frames_wanted(frames, [1])
+        self.assertIn("30..33", str(e.exception))
+
+    def test_main_skips_reference_frames_and_pushes_to_the_right_frames(self):
+        import contextlib
+        import io
+        from unittest import mock
+        frames = [dict(f, load=lambda: None) for f in self._frames(30, 4)]
+        seen, posted = [], []
+
+        def adapter(fr, label_map, a):
+            seen.extend(f["number"] for f in fr)
+            return [ck.rectangle(label_map["car"], f["index"], 1, 1, 4, 4) for f in fr], {}
+        with mock.patch.object(an.ck, "token_for", lambda h, u: "t"), \
+                mock.patch.object(an.ck, "job_dimension", lambda h, t, j: "2d"), \
+                mock.patch.object(an.ck, "fetch_frames", lambda *a, **k: frames), \
+                mock.patch.object(an.ck, "label_ids", lambda h, t, j: {"car": 5}), \
+                mock.patch.object(an.ck, "annotated_frames", lambda h, t, j: {31}), \
+                mock.patch.object(an.ck, "patch", lambda h, p, t, payload: posted.append(payload)), \
+                mock.patch.object(an.ck, "verify_push", lambda h, t, j: "ok"), \
+                mock.patch.dict(an.ADAPTERS, {"bbox": adapter}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            an.main(["--task", "bbox", "--job", "1819", "--host", "http://localhost:8080",
+                     "--model", "yolo11n.pt", "--ensemble", "", "--skip-annotated", "--push"])
+        self.assertEqual(seen, [30, 32, 33])                       # 31 holds reference work
+        self.assertEqual([s["frame"] for s in posted[0]["shapes"]], [30, 32, 33])
+
+    def test_main_pushes_tracks_to_the_right_frames(self):
+        import contextlib
+        import io
+        from unittest import mock
+        frames = [dict(f, load=lambda: None) for f in self._frames(30, 4)]
+        posted = []
+
+        def adapter(fr, label_map, a):
+            shapes = [ck.tracked_shape(i, "rectangle", [1, 1, 4, 4]) for i in (0, 1)]
+            return [ck.track(label_map["car"], ck.close_track(shapes, len(fr)))], {}
+        with mock.patch.object(an.ck, "token_for", lambda h, u: "t"), \
+                mock.patch.object(an.ck, "job_dimension", lambda h, t, j: "2d"), \
+                mock.patch.object(an.ck, "fetch_frames", lambda *a, **k: frames), \
+                mock.patch.object(an.ck, "label_ids", lambda h, t, j: {"car": 5}), \
+                mock.patch.object(an.ck, "patch", lambda h, p, t, payload: posted.append(payload)), \
+                mock.patch.object(an.ck, "verify_push", lambda h, t, j: "ok"), \
+                mock.patch.dict(an.ADAPTERS, {"tracking": adapter}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            an.main(["--task", "tracking", "--job", "1819", "--host", "http://localhost:8080",
+                     "--model", "yolo11n.pt", "--push"])
+        track = posted[0]["tracks"][0]
+        self.assertEqual(track["frame"], 30)
+        self.assertEqual([s["frame"] for s in track["shapes"]], [30, 31, 32])  # 32: outside
 
 
 if __name__ == "__main__":

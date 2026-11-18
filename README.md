@@ -40,7 +40,10 @@ Run `python annotate.py` with no arguments, or with `--guide`, and it asks inste
    flags use, and the login is reused for the rest of the run without being saved anywhere.
 3. It reads the job's labels and frame names and offers only the tasks that job can take. Every
    task it leaves out comes with the reason: a seg task on a bbox-track job, no label of the
-   right type, none of the task's classes among the labels.
+   right type, none of the task's classes among the labels. Body pose is offered only for a
+   17-joint skeleton label, not for a face job's region skeletons. If some frames already hold
+   shapes, such as the course's reference examples, it says how many and asks whether to leave
+   them alone. The answer defaults to yes.
 4. The one extra choice a task needs: the lane class, the label that holds the points, the
    skeleton label, or which bbox detector.
 5. A dry run on the first few frames, with a preview. For your local CVAT or a folder the
@@ -50,6 +53,14 @@ Run `python annotate.py` with no arguments, or with `--guide`, and it asks inste
    frames, so the model loads a second time. It asks separately before deleting shapes an
    earlier run of this tool added.
 7. The command that repeats the same run without questions.
+
+Any account works, and all it needs is a login and a job id. The job id is the number after
+`/jobs/` in the job's link; the task number is not needed. CVAT numbers frames across a whole
+task, so a job that is the second part of its task starts at a later frame (job 1819 on the
+course server is frames 30 to 59). The tool reads that range from the job, fetches and checks
+frames by CVAT's numbers, and writes shapes to them. Until 2026-11-18 it counted every job from
+frame 0. That worked only on jobs that start at 0. On any other job it could not read the
+frames, could not see the reference shapes, and would have written to the wrong frames.
 
 Each run the guide starts is the ordinary command line with the flags it built, so the data
 rule, the 2D/3D job check, the track guard and the payload validation all apply unchanged.

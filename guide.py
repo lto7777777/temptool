@@ -50,6 +50,12 @@ def label_type(label):
     return label.get("type") or "any"
 
 
+def body_skeletons(labels):
+    """Skeleton labels with one sublabel per COCO joint."""
+    return [l for l in labels if label_type(l) == "skeleton"
+            and len(l.get("sublabels") or []) == len(an.COCO17)]
+
+
 def fit(task, spec, labels, track):
     """(True, what it will use) or (False, why not) for one task and one job."""
     want = spec.get("track")
@@ -57,6 +63,13 @@ def fit(task, spec, labels, track):
         return False, "this job's frames are %s-track and %s is a %s task" % (track, task, want)
     names, types = NEEDS[task]
     usable = [l for l in labels if label_type(l) in types]
+    if task == "skeleton":
+        # A body pose is 17 COCO joints. A face job's region skeletons are
+        # skeleton labels too, and offering pose there only fails after the
+        # model has run (job 1819, course server, 2026-11-18).
+        usable = body_skeletons(usable)
+        if not usable:
+            return False, "the job has no %d-joint body skeleton label" % len(an.COCO17)
     if names is None:
         if not usable:
             return False, "the job has no label of type %s" % " or ".join(types)
@@ -141,7 +154,8 @@ def task_flags(task, labels, offline, ask, out):
         if offline:
             return ["--skeleton-label", "person"]
         return ["--skeleton-label", pick_label(ask, out, "\nWhich skeleton label?",
-                                               usable(("skeleton",)), prefer="person")]
+                                               [l["name"] for l in body_skeletons(labels)],
+                                               prefer="person")]
     if task == "bbox":
         model = choose(ask, out, "\nWhich detector?", [
             ("yolo11s.pt", "yolo11s, on this computer (recommended)"),
@@ -184,6 +198,7 @@ def _run(cli, ask, out):
         default=0)
 
     offline = where == "folder"
+    todo = None
     if offline:
         folder = ask_folder(ask, out)
         nframes = len(ck.local_frames(folder))
@@ -211,6 +226,23 @@ def _run(cli, ask, out):
         if not nframes:
             out("This job has no frames, so there is nothing to annotate.")
             return 1
+        # Course jobs arrive with reference shapes on some frames, to follow
+        # as examples. A run that writes over them leaves two copies of every
+        # object for someone to delete, so the default is to leave them alone.
+        # annotated_frames answers in CVAT frame numbers, which on a job that
+        # is not the first part of its task start well above 0.
+        numbers = {ck.frame_number(f) for f in frames}
+        busy = ck.annotated_frames(host, token, job) & numbers
+        if busy:
+            out("%d of %d frames already hold shapes: reference examples, earlier "
+                "runs or hand work." % (len(busy), nframes))
+            if confirm(ask, "Leave those frames alone?", True):
+                if len(busy) >= nframes:
+                    out("Every frame already holds shapes, so there is nothing left to "
+                        "pre-annotate.")
+                    return 0
+                base.append("--skip-annotated")
+                todo = nframes - len(busy)
 
     fits, misfits = [], []
     for task, spec in reg.items():
@@ -231,7 +263,9 @@ def _run(cli, ask, out):
 
     run_args = ["--task", task] + base + task_flags(task, labels, offline, ask, out)
 
-    n = ask_int(ask, out, "\nHow many frames to preview first", default=min(3, nframes))
+    if todo is None:
+        todo = nframes
+    n = ask_int(ask, out, "\nHow many frames to preview first", default=min(3, todo))
     if where == "course":
         out("The course server's frames stay on it, so the preview opens in a window "
             "and nothing is saved.")
@@ -252,8 +286,10 @@ def _run(cli, ask, out):
         # ("nothing would happen"): the same pictures, for every frame.
         final = run_args + ["--stats"] + look
     else:
-        out("\nPushing runs the model on all %d frame(s) of job %d (the preview covered %d) "
-            "and writes the shapes into the job." % (nframes, job, min(n, nframes)))
+        left = (" The %d frame(s) that already hold shapes are left alone."
+                % (nframes - todo)) if todo < nframes else ""
+        out("\nPushing runs the model on %d frame(s) of job %d (the preview covered %d) "
+            "and writes the shapes into the job.%s" % (todo, job, min(n, todo), left))
         if confirm(ask, "Push now?", False):
             final = run_args + ["--push", "--stats"]
             if confirm(ask, "First delete the shapes earlier runs of this tool added to the "
