@@ -32,7 +32,7 @@ spreadsheet.
 On its own, with just `--job`, the report only reads the job: it loads no model and writes
 nothing. That makes it work on hand-labelled jobs too, which is the cross-check. Added to a
 run, it judges what the run pushed, or with `--dry-run` what the run would add, along with
-the run's own notes: no face found, nobody found, faces that came from
+the run's own notes: no face found, nobody found, extra faces left out, faces that came from
 a head crop.
 
 The checks come from the two course guidelines and live in `framecheck.py`:

@@ -1892,6 +1892,31 @@ COCO17_TEMPLATE = [
 ]
 
 
+# The course's HumanPose-17 guideline (section 1, and checked again in its
+# review criteria) decides left and right BY THE PICTURE: "R points (even 2-16)
+# lie on the right of the image, L points (odd 3-17) on the left, whether the
+# driver faces the camera, turns away, twists, or the image is rotated 90
+# degrees. Do not reason from the anatomical arm or leg." The pose model answers
+# anatomically, and the numbered sublabels take COCO's order, so left_eye lands
+# on "2" (an R point). For a driver facing the camera that is the same thing;
+# for a driver seen from the side it is not, and course job 1655 held 39 of 160
+# joint pairs with R left of L (measured 2026-11-18). Ordering each pair by x
+# makes the rule hold for every pose. A pair at the same x is left alone.
+COCO17_PAIRS = [(j, j + 1) for j in range(1, len(COCO17), 2)]
+
+
+def image_sides(points, seen):
+    """Each COCO left/right pair reordered so the left_* joint (an R point in
+    the course's numbering) has the larger x. Pure; returns new lists, and a
+    joint's seen flag travels with its coordinates."""
+    pts, ok = list(points), list(seen)
+    for l, r in COCO17_PAIRS:
+        if pts[l][0] < pts[r][0]:
+            pts[l], pts[r] = pts[r], pts[l]
+            ok[l], ok[r] = ok[r], ok[l]
+    return pts, ok
+
+
 def adapter_skeleton(frames, label_map, a):
     """Human pose as a CVAT SKELETON: joints joined by limbs.
 
@@ -1934,9 +1959,13 @@ def adapter_skeleton(frames, label_map, a):
                 # with pose; its docstring holds the measurement.
                 visible = joints_seen(person, confs[i] if confs is not None else None,
                                       a.kp_conf)
+                xy = [(float(person[j][0]), float(person[j][1]))
+                      for j in range(len(COCO17))]
+                if getattr(a, "sides", "image") == "image":
+                    xy, visible = image_sides(xy, visible)
                 elements, seen = [], 0
                 for j, name in enumerate(COCO17):
-                    x, y = float(person[j][0]), float(person[j][1])
+                    x, y = xy[j]
                     missing = not visible[j]
                     # A point the model placed outside the picture is absent
                     # whatever its confidence says. The course guideline lists
@@ -2218,6 +2247,22 @@ def face_rejection(pts, table, width, height):
     return None
 
 
+def driver_face(faces):
+    """The one face to keep when a frame shows several.
+
+    The Face Landmark-50 guideline (section 4): "more than one face: choose
+    the driver's". Course job 2007 frame 0 got two faces seven skeletons each
+    (measured 2026-11-18, nose tops at x 394 and 558). The cabin camera faces
+    the driver, so the driver's face is the nearest and therefore the largest;
+    the size used is the area of the box around the face's landmarks. Pure.
+    """
+    def area(pts):
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        return (max(xs) - min(xs)) * (max(ys) - min(ys))
+    return max(faces, key=area) if faces else None
+
+
 def adapter_face_skeleton(frames, label_map, a):
     """Facial landmarks as SEVERAL CVAT skeletons, one per face region.
 
@@ -2257,7 +2302,8 @@ def adapter_face_skeleton(frames, label_map, a):
         from ultralytics import YOLO
         head_model = YOLO(resolve_weights(a.head_model, a.trust_weights))
     shapes, totals = [], {}
-    faces = blank = rescued = rejected = 0
+    faces = blank = rescued = extra = rejected = 0
+    extra_frames = []
     rescued_frames = []
     for f in frames:
         img = f["load"]()
@@ -2300,6 +2346,12 @@ def adapter_face_skeleton(frames, label_map, a):
             blank += 1
             note(a, f, "info", "the face model found no face here%s"
                  % ("" if a.head_crop else "; --head-crop may find one"))
+        if len(faces_here) > 1:
+            extra += len(faces_here) - 1
+            extra_frames.append(ck.frame_number(f))
+            note(a, f, "info", "%d other face(s) left out: only the driver's "
+                               "(largest) is labelled" % (len(faces_here) - 1))
+            faces_here = [driver_face(faces_here)]
         for pts in faces_here:
             faces += 1
             for lab in sorted(table):
@@ -2324,6 +2376,10 @@ def adapter_face_skeleton(frames, label_map, a):
     if blank:
         print("  %d frame(s) held no face at --face-conf %.2f, and nothing "
               "was emitted for them" % (blank, a.face_conf), file=sys.stderr)
+    if extra:
+        print("  %d more face(s) on frame(s) %s were left out: the guideline wants "
+              "only the driver's, taken as the largest face"
+              % (extra, extra_frames), file=sys.stderr)
     if rejected:
         print("  %d head-crop face(s) broke a guideline rule and were dropped "
               "(--no-rescue-check keeps them)" % rejected, file=sys.stderr)
@@ -2839,6 +2895,11 @@ def main(argv=None):
                         "course guideline asks for when a joint is hidden but "
                         "can still be placed. Under either one a point the "
                         "model put outside the picture is recorded outside")
+    p.add_argument("--sides", choices=["image", "model"], default="image",
+                   help="skeleton: image (default) puts each R joint on the "
+                        "picture's right and each L joint on its left, as the "
+                        "course guideline requires for every pose; model keeps "
+                        "the pose model's anatomical left and right")
     p.add_argument("--point-map", metavar="FILE",
                    help="faceskel: a JSON {label: {point: landmark index}} "
                         "table, replacing the measured default in FACE50")

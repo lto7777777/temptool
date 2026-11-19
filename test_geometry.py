@@ -4364,5 +4364,128 @@ class JobFrameNumbers(unittest.TestCase):
         self.assertEqual([s["frame"] for s in track["shapes"]], [30, 31, 32])  # 32: outside
 
 
+class GuidelineSides(PoseHiddenJoints):
+    """HumanPose-17 guideline: R points (even sublabels) on the image's right,
+    L points (odd) on its left, for every pose. The harness person has every
+    left_* joint at a SMALLER x than its right_* twin, the side-view case."""
+
+    def _skel(self, person, **kw):
+        shapes, _ = self._run("skeleton", [person], **kw)
+        self.assertEqual(len(shapes), 1)
+        return {e["label_id"] - 10000: e for e in shapes[0]["elements"]}
+
+    def test_pure_swap_keep_tie_and_flags_travel(self):
+        pts = [(float(j), 0.0) for j in range(17)]
+        pts[13], pts[14] = (50.0, 1.0), (50.0, 2.0)          # a tie
+        pts[15], pts[16] = (90.0, 3.0), (10.0, 4.0)          # already right
+        seen = [j % 2 == 1 for j in range(17)]
+        out, ok = an.image_sides(pts, seen)
+        self.assertEqual(out[1], (2.0, 0.0))
+        self.assertEqual(out[2], (1.0, 0.0))
+        self.assertEqual((ok[1], ok[2]), (False, True))
+        self.assertEqual((out[13], out[14]), ((50.0, 1.0), (50.0, 2.0)))
+        self.assertEqual((out[15], out[16]), ((90.0, 3.0), (10.0, 4.0)))
+        self.assertEqual(out[0], (0.0, 0.0))
+        self.assertEqual(pts[1], (1.0, 0.0))                 # input untouched
+
+    def test_every_pair_puts_the_r_point_on_the_right_by_default(self):
+        el = self._skel(self._person())
+        # Spelled out, not read from the code under test: eyes, ears,
+        # shoulders, elbows, wrists, hips, knees, ankles.
+        pairs = [(1, 2), (3, 4), (5, 6), (7, 8), (9, 10), (11, 12), (13, 14), (15, 16)]
+        self.assertEqual(len(pairs), 8)
+        for l, r in pairs:
+            self.assertGreater(el[l]["points"][0], el[r]["points"][0])
+
+    def test_model_keeps_the_anatomical_order(self):
+        import types
+        xy, _ = self._person()
+        shapes, _ = self._run("skeleton", [self._person()])
+        a_el = {e["label_id"] - 10000: e for e in shapes[0]["elements"]}
+        # Re-run with sides=model through the same harness.
+        orig = self._run
+
+        def run_model(task, people, **kw):
+            import contextlib, io, sys
+            from unittest import mock
+            a = types.SimpleNamespace(model="pose.pt", trust_weights=False,
+                                      ensemble=[], point_label="person",
+                                      skeleton_label="person", conf=0.25,
+                                      kp_tol=0.25, min_agreement=0.0,
+                                      kp_conf=0.5, min_joints=5,
+                                      hidden="outside", sides="model")
+            frames = [{"index": 0, "name": "stub.png", "width": 400,
+                       "height": 300,
+                       "load": lambda: np.zeros((300, 400, 3), np.uint8)}]
+            with mock.patch.dict(sys.modules, {"ultralytics": self._yolo(people)}),                     mock.patch.object(an, "resolve_weights", lambda w, t: w),                     contextlib.redirect_stderr(io.StringIO()):
+                return an.ADAPTERS[task](frames, {"person": 7}, a)
+        shapes, _ = run_model("skeleton", [self._person()])
+        el = {e["label_id"] - 10000: e for e in shapes[0]["elements"]}
+        for j in range(17):
+            self.assertEqual(el[j]["points"][:2], [float(xy[j][0]), float(xy[j][1])])
+        self.assertNotEqual(el[1]["points"], a_el[1]["points"])
+
+    def test_a_hidden_joint_keeps_its_flag_when_it_changes_side(self):
+        # left_eye (1) unseen; it has the smaller x, so it moves to slot 2.
+        el = self._skel(self._person(hidden=(1,)))
+        self.assertTrue(el[2]["outside"])
+        self.assertFalse(el[1]["outside"])
+
+
+class DriverFaceOnly(unittest.TestCase):
+    """Face Landmark-50 guideline, section 4: with more than one face in the
+    frame, annotate only the driver's. Job 2007 frame 0 got two."""
+
+    @staticmethod
+    def _face(cx, cy, half):
+        import types
+        # 478 normalised landmarks on a ring of the given size, image 1000x1000.
+        return [types.SimpleNamespace(
+            x=(cx + half * math.cos(2 * math.pi * i / 478)) / 1000.0,
+            y=(cy + half * math.sin(2 * math.pi * i / 478)) / 1000.0)
+            for i in range(478)]
+
+    def _run(self, groups):
+        import contextlib, io, types
+        from unittest import mock
+
+        class Det:
+            def detect(self, image):
+                return types.SimpleNamespace(face_landmarks=groups)
+        mp = types.SimpleNamespace(Image=lambda image_format, data: data,
+                                   ImageFormat=types.SimpleNamespace(SRGB=1))
+        a = types.SimpleNamespace(point_table=an.FACE50, max_subjects=10,
+                                  face_conf=0.3, head_crop=False, face_upscale=1)
+        labels = {lab: 900 + i for i, lab in enumerate(sorted(an.FACE50))}
+        frames = [{"index": 0, "name": "stub.png", "width": 1000, "height": 1000,
+                   "load": lambda: __import__("PIL.Image").Image.new("RGB", (1000, 1000))}]
+        err = io.StringIO()
+        with mock.patch.object(an, "_mp_landmarker", lambda *k, **kw: (mp, Det())),                 contextlib.redirect_stderr(err):
+            shapes, _ = an.adapter_face_skeleton(frames, labels, a)
+        return shapes, err.getvalue()
+
+    def test_pure_largest_wins_and_empty_is_none(self):
+        small = [(0, 0), (10, 10)]
+        big = [(100, 100), (200, 220)]
+        self.assertEqual(an.driver_face([small, big]), big)
+        self.assertEqual(an.driver_face([big, small]), big)
+        self.assertIsNone(an.driver_face([]))
+        wide_thin = [(0, 0), (100, 10)]         # area 1000, the wider one
+        square = [(0, 0), (50, 50)]             # area 2500, the larger one
+        self.assertEqual(an.driver_face([wide_thin, square]), square)
+
+    def test_two_faces_give_one_set_of_seven_from_the_larger(self):
+        shapes, err = self._run([self._face(300, 300, 40), self._face(600, 500, 120)])
+        self.assertEqual(len(shapes), 7)
+        xs = [e["points"][0] for s in shapes for e in s["elements"]]
+        self.assertGreater(min(xs), 470)          # all on the big face at 600 +- 120
+        self.assertIn("1 more face(s) on frame(s) [0] were left out", err)
+
+    def test_one_face_is_untouched_and_says_nothing(self):
+        shapes, err = self._run([self._face(300, 300, 40)])
+        self.assertEqual(len(shapes), 7)
+        self.assertNotIn("left out", err)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
