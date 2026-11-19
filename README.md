@@ -12,8 +12,57 @@ python annotate.py --task skeleton --job <id> --user <MSSV> --skeleton-label per
 python annotate.py --task faceskel --job <id> --user <MSSV> --skip-annotated --head-crop --push
 python annotate.py --task seg  --images ./frames --stats      # offline, no CVAT
 python annotate.py --task seg  --job <id> --user <MSSV> --push --dry-run
+python annotate.py --job <id> --user <MSSV> --report reports/job.md   # read-only: what still needs a person
 python -m unittest test_geometry                              # offline tests, no network
 ```
+
+**`--report FILE` says which frames still need a person.** It sorts every frame of the job
+into four groups:
+
+| status | meaning |
+|---|---|
+| **empty** | nothing is labelled on the frame |
+| **suspect** | something there breaks a guideline rule, or came from the unreliable head-crop pass |
+| **incomplete** | parts were not placed: a face region missing, points marked outside, body joints not placed |
+| **ok** | none of the checks fired |
+
+Each frame in the report links straight to it in CVAT. Use `.md` for reading, `.csv` for a
+spreadsheet.
+
+On its own, with just `--job`, the report only reads the job: it loads no model and writes
+nothing. That makes it work on hand-labelled jobs too, which is the cross-check. Added to a
+run, it judges what the run pushed, or with `--dry-run` what the run would add, along with
+the run's own notes: no face found, nobody found, faces that came from
+a head crop.
+
+The checks come from the two course guidelines and live in `framecheck.py`:
+
+- **Face:** the seven regions are all present, there's one face only (the driver's),
+  mattrai is on the image's left, each brow sits above its eye, nose 10 to 13 runs down,
+  the nose is above the lip, mouth corners 30/36 are at the ends, the inner lip is inside
+  the outer lip, and the eye contours don't cross themselves.
+- **Body:** each R joint is on the image's right of its L twin, and no two visible joints
+  share a spot.
+
+"ok" means no rule fired. It does not mean the labels are right.
+
+**faceskel detection changes (2026-11-19, measured on job 2007 only):**
+
+- **Mouth corners.** Points 36, 42 and 46 now sit on mediapipe's mouth-corner landmarks
+  (291, 78, 308). Normal-pass faces breaking a guideline rule went from 12 of 19 to 5 of 19,
+  and the error against the 6 reference faces stayed level (0.0357 to 0.0360 of a face).
+- **Head-crop gate.** A `--head-crop` face that breaks a shape rule is dropped, and its frame
+  stays on the report as empty. The shape rules are eyes on the wrong sides, a brow below its
+  eye, a nose running up the face, and an eye outline crossing itself. The mouth rules don't
+  count, because good head-crop faces broke them too. On 2007's reference frames the gate kept
+  all 7 head-crop faces, which were 0.02 to 0.12 of a face off. `--no-rescue-check` turns the
+  gate off.
+
+The gate has **not** been tested against job 1819's known-bad head-crop faces (37, 43, 56), so
+don't take it as proof that a kept face is right. It also can't catch a mesh that has slid
+sideways onto the cheek: that face still passes every rule.
+
+A contrast-boosted retry was measured and found no new faces, so it isn't in the tool.
 
 `--dry-run` runs the model, validates every shape, and prints what *would* be written.
 It overrides `--push` and `--clear` rather than combining with them, so a dry run cannot
@@ -42,13 +91,14 @@ Some shapes are never deleted:
 If the ledger is lost, `--clear` finds nothing of the tool's manual shapes, and those have
 to be removed in CVAT by hand.
 
-Six files, and the split matters:
+Seven files, and the split matters:
 
 | file | what it is |
 |---|---|
 | `annotate.py` | the CLI and the eight per-task adapters |
 | `guide.py` | the guided mode: asks the questions, then runs the CLI with the flags it built |
 | `cvatkit.py` | everything not specific to an annotation type: auth, frames, the data policy, shape builders, validation, push, verify |
+| `framecheck.py` | the `--report` verdicts: per-frame guideline checks, pure, no server |
 | `localcheck.py` | round-trips one adapter through a **local** CVAT so you can see what CVAT draws |
 | `localcheck3d.py` | the same for a 3D point-cloud job, against a synthetic scene |
 | `test_geometry.py` | offline tests: geometry, both shape layouts, the judges, the data policy |

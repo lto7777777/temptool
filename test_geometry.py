@@ -404,10 +404,11 @@ class Dependencies(unittest.TestCase):
                   encoding="utf-8") as fh:
             cls.req = fh.read()
         local = {"annotate", "cvatkit", "localcheck", "localcheck3d",
-                 "pcd3d", "test_geometry", "demo", "guide"}
+                 "pcd3d", "test_geometry", "demo", "guide", "framecheck"}
         cls.third_party = set()
         for name in ("annotate.py", "cvatkit.py", "localcheck.py",
-                     "localcheck3d.py", "pcd3d.py", "test_geometry.py", "guide.py"):
+                     "localcheck3d.py", "pcd3d.py", "test_geometry.py", "guide.py",
+                     "framecheck.py"):
             path = os.path.join(cls.here, name)
             with open(path, encoding="utf-8") as fh:
                 tree = ast.parse(fh.read(), name)
@@ -3782,6 +3783,360 @@ class ManualSourceAndLedger(unittest.TestCase):
         if not os.path.exists(ign):
             self.skipTest("no .gitignore beside the kit (not the repo copy)")
         self.assertIn("ledger/", open(ign, encoding="utf-8").read().split())
+
+
+class CoverageReport(unittest.TestCase):
+    """framecheck.py: the per-frame verdict behind --report.
+
+    The faces and bodies here are drawn to the two course guidelines, then
+    broken one rule at a time, so every check is seen to pass AND to fire.
+    """
+
+    REGIONS = ["longmaytrai", "longmayphai", "songmui", "mattrai", "matphai",
+               "moingoai", "moitrong"]
+
+    def labels(self):
+        import framecheck as cv
+        out = [{"id": 900 + r, "name": name, "sublabels": [
+            {"id": r * 100 + p, "name": str(p)} for p in cv.FACE_REGIONS[name]]}
+            for r, name in enumerate(self.REGIONS)]
+        out.append({"id": 800, "name": "person_vf17", "sublabels": [
+            {"id": 8000 + j, "name": str(j)} for j in range(1, 18)]})
+        return out
+
+    def face_points(self):
+        P = {}
+        for i, x in enumerate(range(55, 86, 7)):
+            P[i] = (x, 40)                                   # left brow 0-4
+        for i, x in enumerate(range(115, 146, 7)):
+            P[5 + i] = (x, 40)                               # right brow 5-9
+        for i, y in enumerate((62, 72, 82, 92)):
+            P[10 + i] = (100, y)                             # nose 10-13
+        for base, cx in ((14, 70), (22, 130)):               # eyes, clockwise
+            ring = [(cx - 15, 60), (cx - 8, 56), (cx, 55), (cx + 8, 56),
+                    (cx + 15, 60), (cx + 8, 64), (cx, 65), (cx - 8, 64)]
+            for k, pt in enumerate(ring):
+                P[base + k] = pt
+        outer = [(80, 120), (86, 114), (93, 112), (100, 112), (107, 112), (114, 114),
+                 (120, 120), (114, 126), (107, 128), (100, 129), (93, 128), (86, 126)]
+        inner = [(85, 120), (92, 118), (100, 117), (108, 118), (116, 120),
+                 (108, 122), (100, 123), (92, 122)]
+        for k, pt in enumerate(outer):
+            P[30 + k] = pt
+        for k, pt in enumerate(inner):
+            P[42 + k] = pt
+        return P
+
+    def face(self, frame, P=None, outside=(), drop=()):
+        import framecheck as cv
+        P = P or self.face_points()
+        out = []
+        for r, name in enumerate(self.REGIONS):
+            if name in drop:
+                continue
+            out.append({"frame": frame, "label_id": 900 + r, "type": "skeleton",
+                        "source": "manual", "elements": [
+                            {"label_id": r * 100 + p, "points": list(P[p]),
+                             "outside": p in outside, "occluded": False}
+                            for p in cv.FACE_REGIONS[name]]})
+        return out
+
+    def body(self, frame, swap=(), outside=(), same=None, occluded=()):
+        pts = {1: (100.0, 50.0)}
+        for r in range(2, 17, 2):
+            pts[r], pts[r + 1] = (120.0 + r, 50.0 + 5 * r), (80.0 - r, 50.0 + 5 * r)
+        for r in swap:
+            pts[r], pts[r + 1] = pts[r + 1], pts[r]
+        if same:
+            pts[same[1]] = pts[same[0]]
+        return {"frame": frame, "label_id": 800, "type": "skeleton", "source": "manual",
+                "elements": [{"label_id": 8000 + j, "points": list(pts[j]),
+                              "outside": j in outside, "occluded": j in occluded}
+                             for j in range(1, 18)]}
+
+    def rows(self, shapes, frames=(0,), **kw):
+        import framecheck as cv
+        return cv.frame_rows([{"number": n, "name": "f%d" % n} for n in frames],
+                             shapes, self.labels(), **kw)
+
+    def one(self, shapes, **kw):
+        r = self.rows(shapes, **kw)[0]
+        return r["status"], " | ".join(r["problems"])
+
+    def test_a_guideline_face_and_body_pass_and_an_empty_frame_is_empty(self):
+        rows = self.rows(self.face(0) + [self.body(1)], frames=(0, 1, 2))
+        self.assertEqual([r["status"] for r in rows], ["ok", "ok", "empty"])
+        self.assertEqual([r["objects"] for r in rows], [1, 1, 0])
+
+    def test_each_face_rule_fires_on_its_own(self):
+        cases = {
+            "not above": lambda P: P.update({k: (P[k][0], 70) for k in range(0, 5)}),
+            "outside the outer lip": lambda P: P.update({44: (100, 105)}),
+            "nose tip 13": lambda P: P.update({13: (100, 115)}),
+            "do not run down": lambda P: P.update({11: (100, 90)}),
+            "corners 30/36": lambda P: P.update({30: (95, 120)}),
+            "crosses itself": lambda P: P.update({15: (78, 66), 21: (62, 54)}),
+        }
+        for words, breakit in cases.items():
+            P = self.face_points()
+            breakit(P)
+            status, text = self.one(self.face(0, P))
+            self.assertEqual(status, "suspect", words)
+            self.assertIn(words, text)
+
+    def test_eyes_on_the_wrong_sides_is_flagged_and_stops_the_order_checks(self):
+        P = self.face_points()
+        for k in range(14, 22):
+            P[k], P[k + 8] = P[k + 8], P[k]
+        status, text = self.one(self.face(0, P))
+        self.assertEqual(status, "suspect")
+        self.assertIn("image's left", text)
+        self.assertNotIn("not above", text)
+
+    def test_missing_regions_points_outside_and_two_faces(self):
+        status, text = self.one(self.face(0, drop=("moitrong",)))
+        self.assertEqual(status, "incomplete")
+        self.assertIn("moitrong", text)
+        status, text = self.one(self.face(0, outside=(3, 40)))
+        self.assertEqual((status, "2 face point(s) marked outside" in text), ("incomplete", True))
+        status, text = self.one(self.face(0) + self.face(0))
+        self.assertEqual(status, "suspect")
+        self.assertIn("2 faces labelled", text)
+
+    def test_each_body_rule_fires_and_occluded_twins_may_touch(self):
+        self.assertEqual(self.one([self.body(0, swap=(6,))]),
+                         ("suspect", "R joint left of its L twin: 6/7"))
+        status, text = self.one([self.body(0, outside=(9, 11))])
+        self.assertEqual(status, "incomplete")
+        self.assertIn("2 of 17 joints not placed (9,11)", text)
+        self.assertEqual(self.one([self.body(0, same=(12, 14))])[0], "suspect")
+        self.assertEqual(self.one([self.body(0, same=(12, 14), occluded=(14,))])[0], "ok")
+        # an outside pair is not judged on sides at all
+        self.assertNotIn("twin", self.one([self.body(0, swap=(6,), outside=(7,))])[1])
+
+    def test_suspect_outranks_incomplete_and_notes_count(self):
+        status, _ = self.one([self.body(0, swap=(6,), outside=(9,))])
+        self.assertEqual(status, "suspect")
+        status, text = self.one([self.body(0)], notes={0: [("info", "hello")]})
+        self.assertEqual((status, text), ("ok", "hello"))
+        status, _ = self.one([self.body(0)], notes={0: [("suspect", "from a head crop")]})
+        self.assertEqual(status, "suspect")
+
+    def test_proposed_shapes_count_and_fill_an_empty_frame(self):
+        r = self.rows([], proposed=self.face(0))[0]
+        self.assertEqual((r["status"], r["proposed"], r["objects"]), ("ok", 7, 1))
+
+    def test_render_lists_work_first_with_links_and_csv_has_every_frame(self):
+        import framecheck as cv
+        rows = self.rows(self.face(5) + [self.body(6, swap=(2,))], frames=(5, 6, 7))
+        md = cv.render(rows, "Coverage of job 9",
+                       lambda n: "https://cvat.example/tasks/1/jobs/9?frame=%d" % n)
+        self.assertIn("3 frames: 1 empty, 1 suspect, 0 incomplete, 1 ok.", md)
+        self.assertLess(md.index("[7](https://cvat.example/tasks/1/jobs/9?frame=7)"),
+                        md.index("[6](https://cvat.example"))       # empty before suspect
+        self.assertIn("## Frames with nothing flagged\n\n5", md)
+        csv_text = cv.render(rows, "x", None, fmt="csv").splitlines()
+        self.assertEqual(csv_text[0], "frame,status,objects,proposed,problems,name,link")
+        self.assertEqual(len(csv_text), 4)
+
+    def test_report_alone_is_read_only_and_is_an_action(self):
+        import types
+        base = dict(job=7, images=None, push=False, clear=False, stats=False,
+                    dry_run=False, preview=None, show=False, report="r.md")
+        self.assertTrue(an.report_only(types.SimpleNamespace(**base)))
+        for flag in ("push", "clear", "stats", "dry_run", "show"):
+            self.assertFalse(an.report_only(types.SimpleNamespace(**dict(base, **{flag: True}))), flag)
+        self.assertFalse(an.report_only(types.SimpleNamespace(**dict(base, report=None))))
+        self.assertFalse(an.report_only(types.SimpleNamespace(**dict(base, job=None, images="x"))))
+        self.assertEqual(an.run_problems(types.SimpleNamespace(**base)), [])
+
+    def fake_job(self, held):
+        meta = {"start_frame": 30, "frames": [{"name": "a.jpg"}, {"name": "b.jpg"},
+                                              {"name": "c.jpg"}], "deleted_frames": [32]}
+
+        def get(host, path, token, binary=False):
+            if path.endswith("/data/meta"):
+                return meta
+            if path.startswith("/api/labels"):
+                return {"results": self.labels()}
+            if path.endswith("/annotations"):
+                return {"shapes": held}
+            if path == "/api/jobs/1819":
+                return {"id": 1819, "task_id": 442}
+            raise AssertionError("unexpected read " + path)
+        return get
+
+    def test_main_report_only_reads_writes_the_file_and_never_writes_cvat(self):
+        import contextlib
+        import io
+        import os
+        import shutil
+        import tempfile
+        from unittest import mock
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        out = os.path.join(root, "sub", "cov.md")
+
+        def refuse(*a, **k):
+            raise AssertionError("a report-only run must not write or run a model")
+        with mock.patch.object(an.ck, "token_for", lambda h, u: "t"), \
+                mock.patch.object(an.ck, "get", self.fake_job(self.face(31))), \
+                mock.patch.object(an.ck, "patch", refuse), \
+                mock.patch.object(an.ck, "fetch_frames", refuse), \
+                mock.patch.dict(an.ADAPTERS, {k: refuse for k in an.ADAPTERS}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(an.main(["--job", "1819", "--host", "https://cvat.example",
+                                      "--report", out]), 0)
+        text = open(out, encoding="utf-8").read()
+        self.assertIn("2 frames: 1 empty, 0 suspect, 0 incomplete, 1 ok.", text)  # 32 deleted
+        self.assertIn("[30](https://cvat.example/tasks/442/jobs/1819?frame=30)", text)
+
+    def test_main_dry_run_report_carries_proposed_shapes_and_adapter_notes(self):
+        import contextlib
+        import io
+        import os
+        import shutil
+        import tempfile
+        from unittest import mock
+        frames = [dict(f, load=lambda: None) for f in JobFrameNumbers._frames(30, 3)]
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        out = os.path.join(root, "cov.csv")
+
+        def adapter(fr, label_map, a):
+            # as in the real adapter, the head-crop note sits on a frame that
+            # got a shape; an empty frame outranks any note
+            an.note(a, fr[2], "suspect", "face came from the head-crop pass")
+            return [ck.rectangle(label_map["car"], f["index"], 1, 1, 4, 4)
+                    for f in (fr[0], fr[2])], {}
+        meta3 = {"start_frame": 30, "frames": [{"name": "a"}, {"name": "b"}, {"name": "c"}]}
+        base_get = self.fake_job([])
+
+        def get(host, path, token, binary=False):
+            return meta3 if path.endswith("/data/meta") else base_get(host, path, token)
+        with mock.patch.object(an.ck, "token_for", lambda h, u: "t"), \
+                mock.patch.object(an.ck, "job_dimension", lambda h, t, j: "2d"), \
+                mock.patch.object(an.ck, "fetch_frames", lambda *a, **k: frames), \
+                mock.patch.object(an.ck, "label_ids", lambda h, t, j: {"car": 5}), \
+                mock.patch.object(an.ck, "get", get), \
+                mock.patch.dict(an.ADAPTERS, {"bbox": adapter}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            an.main(["--task", "bbox", "--job", "1819", "--host", "https://cvat.example",
+                     "--model", "yolo11n.pt", "--ensemble", "", "--dry-run",
+                     "--report", out])
+        rows = {r.split(",")[0]: r for r in open(out, encoding="utf-8").read().splitlines()[1:]}
+        self.assertTrue(rows["30"].startswith("30,ok,1,1,"), rows["30"])   # would add one box
+        self.assertTrue(rows["31"].startswith("31,empty,"), rows["31"])
+        self.assertTrue(rows["32"].startswith("32,suspect,1,1,"), rows["32"])
+        self.assertIn("head-crop", rows["32"])
+
+    def test_offline_labels_name_the_placeholder_ids_like_a_real_job(self):
+        import types
+        a = types.SimpleNamespace(task="skeleton", skeleton_label="person")
+        labs = an.offline_labels(a, {"person": 3, "car": 4})
+        subs = {s["id"]: s["name"] for s in next(l for l in labs if l["name"] == "person")["sublabels"]}
+        ids = an.placeholder_joint_ids()
+        self.assertEqual(subs[ids["nose"]], "1")
+        self.assertEqual(subs[ids[an.COCO17[-1]]], "17")
+        a = types.SimpleNamespace(task="faceskel", skeleton_label=None, point_table=an.FACE50)
+        labs = an.offline_labels(a, {lab: 90000 + i for i, lab in enumerate(sorted(an.FACE50))})
+        named = {s["name"] for l in labs for s in l["sublabels"]}
+        self.assertEqual(named, {str(p) for pts in an.FACE50.values() for p in pts})
+
+
+class HeadCropGate(unittest.TestCase):
+    """face_check / face_rejection: the guideline gate on head-crop faces.
+
+    Faces are built as mediapipe would hand them over (478 landmarks), with
+    the FACE50 landmarks moved to a guideline-shaped face, so the gate is
+    tested through the real point table rather than a copy of it.
+    """
+
+    def mesh(self, P=None):
+        P = P or CoverageReport.face_points(None)
+        pts = [(0.0, 0.0)] * 478
+        for lab, m in an.FACE50.items():
+            for p, idx in m.items():
+                pts[idx] = tuple(float(v) for v in P[int(p)])
+        return pts
+
+    def test_a_guideline_face_passes_and_each_shape_rule_rejects(self):
+        self.assertEqual(an.face_check(self.mesh(), an.FACE50, 640, 480), [])
+        self.assertIsNone(an.face_rejection(self.mesh(), an.FACE50, 640, 480))
+        breaks = {
+            "is not above": lambda P: P.update({k: (P[k][0], 70) for k in range(0, 5)}),
+            "do not run down": lambda P: P.update({11: (100, 90)}),
+            "crosses itself": lambda P: P.update({15: (78, 66), 21: (62, 54)}),
+            "image's left": lambda P: [P.update({k: P[k + 8], k + 8: P[k]}) for k in range(14, 22)],
+        }
+        for words, breakit in breaks.items():
+            P = CoverageReport.face_points(None)
+            breakit(P)
+            why = an.face_rejection(self.mesh(P), an.FACE50, 640, 480)
+            self.assertIsNotNone(why, words)
+            self.assertIn(words, why)
+
+    def test_mouth_rules_report_but_never_reject(self):
+        for change in ({44: (100, 105)}, {30: (95, 120)}):
+            P = CoverageReport.face_points(None)
+            P.update(change)
+            self.assertTrue(an.face_check(self.mesh(P), an.FACE50, 640, 480))
+            self.assertIsNone(an.face_rejection(self.mesh(P), an.FACE50, 640, 480))
+
+    def test_points_outside_the_picture_do_not_reject(self):
+        self.assertIsNone(an.face_rejection(self.mesh(), an.FACE50, 90, 90))
+        levels = {lv for lv, _ in an.face_check(self.mesh(), an.FACE50, 90, 90)}
+        self.assertEqual(levels, {"incomplete"})
+
+    def test_a_table_of_other_regions_gives_no_verdict(self):
+        other = {"anything": {"0": 1, "1": 2}}
+        self.assertEqual(an.face_check(self.mesh(), other, 640, 480), [])
+
+    def test_the_corner_points_sit_on_mediapipes_corners(self):
+        # guideline 2.1: 30/36 outer and 42/46 inner are the mouth corners;
+        # 61/291 and 78/308 are mediapipe's corner landmarks.
+        self.assertEqual((an.FACE50["moingoai"]["30"], an.FACE50["moingoai"]["36"]), (61, 291))
+        self.assertEqual((an.FACE50["moitrong"]["42"], an.FACE50["moitrong"]["46"]), (78, 308))
+
+    def test_the_adapter_drops_a_broken_head_crop_face_and_keeps_a_good_one(self):
+        import contextlib
+        import io
+        import sys
+        import types
+        from unittest import mock
+        good = self.mesh()
+        P = CoverageReport.face_points(None)
+        P.update({k: (P[k][0], 70) for k in range(0, 5)})
+        bad = self.mesh(P)
+
+        class Det:
+            def detect(self, image):
+                return types.SimpleNamespace(face_landmarks=[])
+        fake_mp = types.SimpleNamespace(Image=lambda **k: None,
+                                        ImageFormat=types.SimpleNamespace(SRGB=1))
+        img = __import__("PIL.Image").Image.new("RGB", (640, 480))
+        frames = [{"index": i, "number": i, "name": "f%d" % i, "width": 640,
+                   "height": 480, "load": lambda: img} for i in range(2)]
+        crops = iter([[bad], [good]])
+        labels = {lab: 900 + i for i, lab in enumerate(sorted(an.FACE50))}
+        for keep in (True, False):
+            crops = iter([[bad], [good]])
+            a = types.SimpleNamespace(point_table=an.FACE50, max_subjects=1, face_conf=0.3,
+                                      head_crop=True, head_model="x", trust_weights=False,
+                                      face_upscale=1, rescue_check=keep, frame_notes={})
+            with mock.patch.object(an, "_mp_landmarker", lambda *k: (fake_mp, Det())), \
+                    mock.patch.object(an, "_head_boxes", lambda *k: [((0, 0, 9, 9), 0.0)]), \
+                    mock.patch.object(an, "_faces_in_crop", lambda *k: next(crops)), \
+                    mock.patch.object(an, "resolve_weights", lambda *k: "x"), \
+                    mock.patch.dict(sys.modules, {"ultralytics": types.SimpleNamespace(YOLO=lambda p: object())}), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                shapes, _ = an.adapter_face_skeleton(frames, labels, a)
+            on = sorted({s["frame"] for s in shapes})
+            if keep:
+                self.assertEqual(on, [1])                       # frame 0's face dropped
+                self.assertIn("rejected", a.frame_notes[0][0][1])
+            else:
+                self.assertEqual(on, [0, 1])                    # --no-rescue-check keeps it
 
 
 class HeadCropBox(unittest.TestCase):

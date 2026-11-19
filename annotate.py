@@ -33,6 +33,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import cvatkit as ck  # noqa: E402  (needs the path set above)
+import framecheck  # noqa: E402
 
 # Cityscapes 19 eval classes, canonical order. CVAT spells two with underscores.
 CITYSCAPES19 = [
@@ -1918,8 +1919,7 @@ def adapter_skeleton(frames, label_map, a):
     # Offline runs have no server and therefore no sublabel ids. Placeholders
     # keep --dry-run honest about geometry while being obviously not real;
     # the push paths look the ids up and re-key before anything is sent.
-    joint_ids = getattr(a, "joint_ids", None) or {
-        n: 10000 + i for i, n in enumerate(COCO17)}
+    joint_ids = getattr(a, "joint_ids", None) or placeholder_joint_ids()
 
     shapes, totals, dropped, absent = [], {}, 0, 0
     for f in frames:
@@ -1955,6 +1955,8 @@ def adapter_skeleton(frames, label_map, a):
                     seen += 0 if missing else 1
                 if seen < a.min_joints:
                     dropped += 1
+                    note(a, f, "info", "a figure with only %d visible joint(s) was "
+                                       "left out (--min-joints %d)" % (seen, a.min_joints))
                     continue
                 # Counted AFTER the drop, so the numerator and the
                 # denominator describe the same set of figures. Counting it
@@ -1966,6 +1968,8 @@ def adapter_skeleton(frames, label_map, a):
                                           elements))
                 totals[parent] = totals.get(parent, 0) + 1
                 n += 1
+        if n == 0:
+            note(a, f, "info", "the pose model found nobody here")
         print("  frame %3d  %-28s %3d skeleton(s)"
               % (ck.frame_number(f), f["name"][-28:], n), file=sys.stderr)
     if dropped:
@@ -2009,10 +2013,17 @@ FACE50 = {
                 "19": 154, "20": 145, "21": 163},
     "matphai": {"22": 362, "23": 384, "24": 386, "25": 388, "26": 263,
                 "27": 390, "28": 374, "29": 380},
+    # 36, 42 and 46 are the mouth corners in the guideline (30/36 outer,
+    # 42/46 inner), so they sit on mediapipe's corner landmarks 291, 78 and
+    # 308. The nearest-mean vote had picked 375, 77 and 307, which put 36 on
+    # the lower lip and pushed inner corner 46 outside the outer lip. Measured
+    # on job 2007, 2026-11-19: normal-pass faces breaking a guideline rule
+    # 12/19 -> 5/19; mean error on the 6 reference faces 0.0357 -> 0.0360 of a
+    # face, i.e. no measurable cost.
     "moingoai": {"30": 61, "31": 74, "32": 37, "33": 0, "34": 267, "35": 272,
-                 "36": 375, "37": 321, "38": 314, "39": 17, "40": 84,
+                 "36": 291, "37": 321, "38": 314, "39": 17, "40": 84,
                  "41": 91},
-    "moitrong": {"42": 77, "43": 178, "44": 13, "45": 402, "46": 307,
+    "moitrong": {"42": 78, "43": 178, "44": 13, "45": 402, "46": 308,
                  "47": 403, "48": 15, "49": 179},
 }
 
@@ -2170,6 +2181,43 @@ def _faces_in_crop(mp, det, img, box, roll=0.0, min_side=256.0, min_roll=15.0):
     return []
 
 
+def face_check(pts, table, width, height):
+    """framecheck's verdict on ONE face mediapipe returned, before it becomes
+    shapes: the same guideline rules --report applies to a finished job.
+
+    `pts` are the landmarks in frame pixels, `table` the {region: {point:
+    landmark}} map. A table whose regions are not the course's seven gives
+    no verdict (framecheck only knows those), so the gate is then a no-op.
+    """
+    regions, sub = {}, {}
+    for lab, mapping in table.items():
+        els = []
+        for p, idx in mapping.items():
+            if idx >= len(pts):
+                continue
+            x, y = pts[idx]
+            sub[(lab, p)] = (lab, str(p))
+            els.append({"label_id": (lab, p), "points": [x, y],
+                        "outside": not (0 <= x < width and 0 <= y < height)})
+        regions[lab] = [{"elements": els}]
+    return framecheck.face_problems(regions, sub)
+
+
+def face_rejection(pts, table, width, height):
+    """The first SHAPE rule a candidate face breaks, or None.
+
+    Only framecheck.SHAPE_RULES reject: brows below eyes, eyes on the wrong
+    sides, a nose running up, an eye outline crossing itself. The two mouth
+    rules do not, because on job 2007 they fired on head-crop faces that sat
+    within 0.02-0.12 of a face of the reference; a point outside the picture
+    does not either, the guideline marks those.
+    """
+    for level, text in face_check(pts, table, width, height):
+        if level == "suspect" and any(k in text for k in framecheck.SHAPE_RULES):
+            return text
+    return None
+
+
 def adapter_face_skeleton(frames, label_map, a):
     """Facial landmarks as SEVERAL CVAT skeletons, one per face region.
 
@@ -2202,17 +2250,14 @@ def adapter_face_skeleton(frames, label_map, a):
     # Offline runs have no server and so no sublabel ids. Placeholders keep a
     # dry run honest about geometry while being obviously not real; main()
     # looks the ids up for any run against a job.
-    ids = getattr(a, "face_ids", None) or {
-        lab: {p: 20000 + i * 100 + k
-              for k, p in enumerate(sorted(pts, key=int))}
-        for i, (lab, pts) in enumerate(sorted(table.items()))}
+    ids = getattr(a, "face_ids", None) or placeholder_face_ids(table)
     mp, det = _mp_landmarker("face", a.max_subjects, a.face_conf)
     head_model = None
     if a.head_crop:
         from ultralytics import YOLO
         head_model = YOLO(resolve_weights(a.head_model, a.trust_weights))
     shapes, totals = [], {}
-    faces = blank = rescued = 0
+    faces = blank = rescued = rejected = 0
     rescued_frames = []
     for f in frames:
         img = f["load"]()
@@ -2232,6 +2277,16 @@ def adapter_face_skeleton(frames, label_map, a):
         if not faces_here and head_model is not None:
             for box, roll in _head_boxes(img, head_model, a):
                 found = _faces_in_crop(mp, det, img, box, roll)
+                if found and getattr(a, "rescue_check", True):
+                    # The gate. Measured on job 1819, 3 of 7 head-crop faces
+                    # were over half a face off; a face that breaks a
+                    # guideline rule is dropped rather than pushed, and the
+                    # frame stays on the report's list for a person.
+                    why = face_rejection(found[0], table, W, H)
+                    if why:
+                        rejected += 1
+                        note(a, f, "info", "a head-crop face was rejected: %s" % why)
+                        found = []
                 if found:
                     faces_here.append(found[0])
                     rescued += 1
@@ -2239,8 +2294,12 @@ def adapter_face_skeleton(frames, label_map, a):
                     break
             if faces_here:
                 rescued_frames.append(ck.frame_number(f))
+                note(a, f, "suspect", "face came from the head-crop pass; on job "
+                                      "1819, 3 of 7 such faces were badly wrong")
         if not faces_here:
             blank += 1
+            note(a, f, "info", "the face model found no face here%s"
+                 % ("" if a.head_crop else "; --head-crop may find one"))
         for pts in faces_here:
             faces += 1
             for lab in sorted(table):
@@ -2265,6 +2324,9 @@ def adapter_face_skeleton(frames, label_map, a):
     if blank:
         print("  %d frame(s) held no face at --face-conf %.2f, and nothing "
               "was emitted for them" % (blank, a.face_conf), file=sys.stderr)
+    if rejected:
+        print("  %d head-crop face(s) broke a guideline rule and were dropped "
+              "(--no-rescue-check keeps them)" % rejected, file=sys.stderr)
     if rescued:
         print("  %d face(s) on %d frame(s) came from the head-crop pass and "
               "are the ones to review first: %s"
@@ -2416,6 +2478,85 @@ def ignore_bottom_warning(task, frac):
                                      for k, v in sorted(IGNORE_BOTTOM.items()))))
 
 
+def note(a, frame, level, text):
+    """Leave a remark on one frame for the coverage report (--report).
+
+    `level` is one of framecheck.ORDER ("suspect", "incomplete", ...), which can
+    raise the frame's status, or "info", which only adds the text. Nothing
+    happens when no report was asked for.
+    """
+    book = getattr(a, "frame_notes", None)
+    if book is not None:
+        book.setdefault(ck.frame_number(frame), []).append((level, text))
+
+
+def placeholder_joint_ids():
+    """Sublabel ids for an offline skeleton run, where no job supplies them."""
+    return {n: 10000 + i for i, n in enumerate(COCO17)}
+
+
+def placeholder_face_ids(table):
+    """Sublabel ids for an offline faceskel run, one block of 100 per region."""
+    return {lab: {p: 20000 + i * 100 + k for k, p in enumerate(sorted(pts, key=int))}
+            for i, (lab, pts) in enumerate(sorted(table.items()))}
+
+
+def offline_labels(a, label_map):
+    """CVAT-shaped label records for an --images run, so the coverage report
+    can name skeleton points the same way it does for a real job."""
+    out = [{"id": i, "name": n, "sublabels": []} for n, i in label_map.items()]
+    by_name = {l["name"]: l for l in out}
+    if a.task == "skeleton" and a.skeleton_label in by_name:
+        by_name[a.skeleton_label]["sublabels"] = [
+            {"id": sid, "name": str(COCO17.index(n) + 1)}
+            for n, sid in placeholder_joint_ids().items()]
+    if a.task == "faceskel":
+        for lab, pts in placeholder_face_ids(a.point_table).items():
+            if lab in by_name:
+                by_name[lab]["sublabels"] = [{"id": sid, "name": str(p)}
+                                             for p, sid in pts.items()]
+    return out
+
+
+def job_report_inputs(host, token, job_id):
+    """What the coverage report needs from a job, read-only: its frames, its
+    labels, the shapes it holds now, and its task id for the links."""
+    meta = ck.get(host, "/api/jobs/%d/data/meta" % job_id, token)
+    deleted = {int(x) for x in meta.get("deleted_frames") or []}
+    frames = [{"number": n, "name": f.get("name", "")}
+              for f, n in zip(meta.get("frames") or [], ck.job_frame_numbers(meta))
+              if n not in deleted]
+    labels = ck.label_info(host, token, job_id)
+    shapes = ck.get(host, "/api/jobs/%d/annotations" % job_id, token).get("shapes", [])
+    try:
+        task = ck.get(host, "/api/jobs/%d" % job_id, token).get("task_id")
+    except Exception as e:                   # links are a convenience, not a need
+        print("note: no links in the report, the job record was unreadable (%s)"
+              % type(e).__name__, file=sys.stderr)
+        task = None
+    return frames, labels, shapes, task
+
+
+def write_report(a, frames, labels, shapes, task=None, notes=None, proposed=()):
+    """Judge every frame, write the report to a.report, print one summary line."""
+    rows = framecheck.frame_rows(frames, shapes, labels, notes, proposed)
+    link = None
+    if task and a.job:
+        base = a.host.rstrip("/")
+        link = lambda n: "%s/tasks/%d/jobs/%d?frame=%d" % (base, task, a.job, n)  # noqa: E731
+    title = ("Coverage of job %d" % a.job) if a.job else ("Coverage of %s" % a.images)
+    fmt = "csv" if a.report.lower().endswith(".csv") else "md"
+    folder = os.path.dirname(os.path.abspath(a.report))
+    os.makedirs(folder, exist_ok=True)
+    with open(a.report, "w", encoding="utf-8", newline="") as fh:
+        fh.write(framecheck.render(rows, title, link, fmt))
+    s = framecheck.summary(rows)
+    print("report %s: %d frame(s), %d empty, %d suspect, %d incomplete, %d ok"
+          % (a.report, len(rows), s["empty"], s["suspect"], s["incomplete"], s["ok"]),
+          file=sys.stderr)
+    return rows
+
+
 def write_plan(a, n_shapes=None):
     """The server-side changes this run would make, in plain words.
 
@@ -2445,10 +2586,19 @@ def run_problems(a):
     if not a.job and not a.images:
         out.append("need --job or --images")
     if (not a.push and not a.clear and not a.stats and not a.dry_run
-            and not getattr(a, "preview", None) and not getattr(a, "show", False)):
+            and not getattr(a, "preview", None) and not getattr(a, "show", False)
+            and not getattr(a, "report", None)):
         out.append("nothing would happen: pass --push, --clear, --stats, "
-                   "--dry-run, --preview or --show")
+                   "--dry-run, --preview, --show or --report")
     return out
+
+
+def report_only(a):
+    """True when --report is the only thing asked of a job: read it, judge it,
+    write the report, and never load a model or write to the server. Pure."""
+    return bool(getattr(a, "report", None) and a.job and not (
+        a.push or a.clear or a.stats or a.dry_run
+        or getattr(a, "preview", None) or getattr(a, "show", False)))
 
 
 def unbuilt_refusal(spec, task_name, model):
@@ -2706,6 +2856,10 @@ def main(argv=None):
                         "model locates. Off by default because it can only "
                         "add faces, and an added face is the one most worth "
                         "reviewing; the run names the frames it came from")
+    p.add_argument("--no-rescue-check", dest="rescue_check", action="store_false",
+                   help="faceskel: keep head-crop faces that break a guideline "
+                        "rule. By default they are dropped, because on job "
+                        "1819 3 of 7 head-crop faces were badly wrong")
     p.add_argument("--head-model", default="yolo11n-pose.pt", metavar="WEIGHTS",
                    help="faceskel: the pose model that locates a head for "
                         "--head-crop. Only its nose, eye and ear joints are "
@@ -2764,6 +2918,12 @@ def main(argv=None):
                         "ones, and the ones the local ledger recorded that "
                         "nobody has edited since. Edited, imported and "
                         "hand-drawn shapes stay")
+    p.add_argument("--report", metavar="FILE",
+                   help="write a coverage report: every frame of the job sorted "
+                        "into empty / suspect / incomplete / ok, with a CVAT link "
+                        "and what to do. .md or .csv. Alone with --job it only "
+                        "reads the job (no model, no write); with a run it covers "
+                        "what the run added or would add")
     p.add_argument("--source", choices=("manual", "auto"), default="manual",
                    help="what CVAT records as the shapes' origin. manual "
                         "(default) shows no tag on the canvas; auto shows "
@@ -2789,6 +2949,12 @@ def main(argv=None):
         return guide.run(main)
     if a.tasks:
         return print_registry(reg)
+    if report_only(a):
+        # Read-only by construction: no model, no frames, no write. It judges
+        # whatever the job holds, so it also reports on hand-labelled jobs.
+        token = ck.token_for(a.host, a.user)
+        write_report(a, *job_report_inputs(a.host, token, a.job))
+        return 0
     if not a.task:
         p.error("--task is required (or --tasks to list them)")
 
@@ -2914,6 +3080,8 @@ def main(argv=None):
     print("task %s | shape %s | model %s | %d frames"
           % (a.task, spec["shape"], a.model, len(frames)), file=sys.stderr)
     t0 = time.time()
+    if a.report:
+        a.frame_notes = {}
     shapes, totals = ADAPTERS[a.task](frames, label_map, a)
     dt = time.time() - t0
     # A track is not a shape and does not go in the same array of the payload.
@@ -2967,6 +3135,18 @@ def main(argv=None):
         print("server says: %s" % ck.verify_push(a.host, token, a.job), file=sys.stderr)
     elif a.push:
         print("--push needs --job", file=sys.stderr)
+    if a.report:
+        pushed = bool(a.push and a.job and not a.dry_run)
+        # Tracks are judged by nothing here yet, so a tracking run reports
+        # only what the job already holds.
+        mine = shapes if kind != "tracks" else []
+        if a.job:
+            jf, labels, held, task = job_report_inputs(a.host, token, a.job)
+            write_report(a, jf, labels, held, task, a.frame_notes,
+                         () if pushed else ck.to_job_frames(mine, job_frames))
+        else:
+            write_report(a, [{"number": f["index"], "name": f["name"]} for f in frames],
+                         offline_labels(a, label_map), [], None, a.frame_notes, mine)
     return 0
 
 
