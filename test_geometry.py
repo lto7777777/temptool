@@ -4123,10 +4123,11 @@ class HeadCropGate(unittest.TestCase):
             crops = iter([[bad], [good]])
             a = types.SimpleNamespace(point_table=an.FACE50, max_subjects=1, face_conf=0.3,
                                       head_crop=True, head_model="x", trust_weights=False,
-                                      face_upscale=1, rescue_check=keep, frame_notes={})
+                                      face_upscale=1, rescue_check=keep, frame_notes={},
+                                      crop_turns="")      # the gate alone, one try per box
             with mock.patch.object(an, "_mp_landmarker", lambda *k: (fake_mp, Det())), \
                     mock.patch.object(an, "_head_boxes", lambda *k: [((0, 0, 9, 9), 0.0)]), \
-                    mock.patch.object(an, "_faces_in_crop", lambda *k: next(crops)), \
+                    mock.patch.object(an, "_faces_in_crop", lambda *k, **kw: next(crops)), \
                     mock.patch.object(an, "resolve_weights", lambda *k: "x"), \
                     mock.patch.dict(sys.modules, {"ultralytics": types.SimpleNamespace(YOLO=lambda p: object())}), \
                     contextlib.redirect_stderr(io.StringIO()):
@@ -4137,6 +4138,255 @@ class HeadCropGate(unittest.TestCase):
                 self.assertIn("rejected", a.frame_notes[0][0][1])
             else:
                 self.assertEqual(on, [0, 1])                    # --no-rescue-check keeps it
+
+
+class TurnsAndRefit(unittest.TestCase):
+    """--crop-turns and refit_face, from the job 2010 sweep (2026-11-19)."""
+
+    def mesh(self, P=None, shift=0.0):
+        pts = HeadCropGate.mesh(None, P)
+        return [(x + shift, y) for x, y in pts]
+
+    def mouth_broken(self, shift=0.0):
+        P = CoverageReport.face_points(None)
+        P[44] = (100, 105)                       # inner lip point outside the outer lip
+        return self.mesh(P, shift)
+
+    def test_crop_turns_parse(self):
+        self.assertEqual(an.crop_turns("20,40"), [20.0, 40.0])
+        self.assertEqual(an.crop_turns("-20, 40"), [20.0, 40.0])
+        self.assertEqual(an.crop_turns(""), [])
+
+    def test_face_apart_is_zero_for_the_same_face_and_large_for_another(self):
+        self.assertEqual(an.face_apart(self.mesh(), self.mesh(), an.FACE50), 0.0)
+        self.assertGreater(an.face_apart(self.mesh(), self.mesh(shift=200), an.FACE50), 1.0)
+        self.assertLess(an.face_apart(self.mesh(), self.mesh(shift=2), an.FACE50), 0.10)
+
+    def test_refit_takes_the_same_face_with_fewer_rules(self):
+        new, how = an.refit_face(self.mouth_broken(), [("2x", lambda: self.mesh(shift=1))],
+                                 an.FACE50, 640, 480)
+        self.assertEqual(how, "2x")
+        self.assertEqual(an.face_check(new, an.FACE50, 640, 480), [])
+
+    def test_refit_refuses_another_face_a_shape_break_or_no_gain(self):
+        P = CoverageReport.face_points(None)
+        P.update({k: (P[k][0], 70) for k in range(0, 5)})        # brows below eyes
+        for alt in (self.mesh(shift=200),                       # a different face
+                    self.mesh(P),                               # breaks a shape rule
+                    self.mouth_broken(shift=1)):                # no fewer rules
+            old = self.mouth_broken()
+            new, how = an.refit_face(old, [("x", lambda alt=alt: alt)], an.FACE50, 640, 480)
+            self.assertIsNone(how)
+            self.assertIs(new, old)
+
+    def test_refit_refuses_a_shape_break_even_with_fewer_rules(self):
+        P = CoverageReport.face_points(None)
+        P[44] = (100, 105)                       # inner lip outside the outer lip
+        P[30] = (95, 120)                        # and corner 30 not at the end
+        two_mouth_rules = self.mesh(P)
+        Q = CoverageReport.face_points(None)
+        Q.update({k: (Q[k][0], 61) for k in range(0, 5)})   # brow just below its eye
+        one_shape_rule = self.mesh(Q)
+        self.assertEqual(sum(1 for lv, _ in an.face_check(two_mouth_rules, an.FACE50, 640, 480)
+                             if lv == "suspect"), 2)
+        self.assertIsNotNone(an.face_rejection(one_shape_rule, an.FACE50, 640, 480))
+        self.assertLess(an.face_apart(two_mouth_rules, one_shape_rule, an.FACE50), 0.10)
+        new, how = an.refit_face(two_mouth_rules, [("x", lambda: one_shape_rule)],
+                                 an.FACE50, 640, 480)
+        self.assertIsNone(how)
+
+    def test_refit_does_not_rerun_the_model_for_a_clean_face(self):
+        def boom():
+            raise AssertionError("a clean face must not trigger another model run")
+        new, how = an.refit_face(self.mesh(), [("2x", boom)], an.FACE50, 640, 480)
+        self.assertIsNone(how)
+
+    def adapter(self, plain=None, crop_on_turn=None, plain_2x=None, **flags):
+        """Run adapter_face_skeleton on one fake frame. `plain` is what the full
+        frame yields, `plain_2x` what the 2x copy yields, `crop_on_turn` the
+        turn at which a head crop finds a good face."""
+        import contextlib
+        import io
+        import sys
+        import types
+        from unittest import mock
+        W, H = 640, 480
+
+        def lms(pts):
+            return [types.SimpleNamespace(x=x / W, y=y / H) for x, y in pts]
+
+        class Det:
+            def detect(self, image):
+                big = image.shape[1] > W
+                got = plain_2x if big else plain
+                return types.SimpleNamespace(face_landmarks=[lms(got)] if got else [])
+        fake_mp = types.SimpleNamespace(Image=lambda image_format, data: data,
+                                        ImageFormat=types.SimpleNamespace(SRGB=1))
+        img = __import__("PIL.Image").Image.new("RGB", (W, H))
+        frames = [{"index": 0, "number": 0, "name": "f0", "width": W, "height": H,
+                   "load": lambda: img}]
+        labels = {lab: 900 + i for i, lab in enumerate(sorted(an.FACE50))}
+        tried = []
+
+        def crop(mp, det, im, box, roll=0.0, min_side=256.0, min_roll=15.0):
+            tried.append(roll)
+            return [self.mesh()] if crop_on_turn is not None and roll == crop_on_turn else []
+        a = types.SimpleNamespace(point_table=an.FACE50, max_subjects=1, face_conf=0.3,
+                                  head_crop=True, head_model="x", trust_weights=False,
+                                  face_upscale=1, rescue_check=True, frame_notes={},
+                                  crop_turns="20,40", refit=True)
+        for k, v in flags.items():
+            setattr(a, k, v)
+        with mock.patch.object(an, "_mp_landmarker", lambda *k: (fake_mp, Det())), \
+                mock.patch.object(an, "_head_boxes", lambda *k: [((0, 0, 99, 99), 5.0)]), \
+                mock.patch.object(an, "_faces_in_crop", crop), \
+                mock.patch.object(an, "resolve_weights", lambda *k: "x"), \
+                mock.patch.dict(sys.modules, {"ultralytics": types.SimpleNamespace(YOLO=lambda p: object())}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            shapes, _ = an.adapter_face_skeleton(frames, labels, a)
+        return shapes, a.frame_notes, tried
+
+    def test_a_turned_crop_rescues_a_face_the_pose_tilt_missed(self):
+        shapes, notes, tried = self.adapter(crop_on_turn=20.0)
+        self.assertEqual(len(shapes), 7)
+        self.assertEqual(tried[:2], [5.0, 20.0])          # pose tilt first, then turns
+        shapes, _, tried = self.adapter(crop_on_turn=20.0, crop_turns="")
+        self.assertEqual((shapes, tried), ([], [5.0]))     # "" = the old behaviour
+
+    def test_the_adapter_refits_a_rule_breaking_face_from_the_2x_copy(self):
+        shapes, notes, _ = self.adapter(plain=self.mouth_broken(), plain_2x=self.mesh(shift=1))
+        self.assertIn("refitted from a 2x copy", " ".join(t for _, t in notes[0]))
+        lip = [s for s in shapes if s["label_id"] == 900 + sorted(an.FACE50).index("moitrong")][0]
+        p44 = [e for e in lip["elements"]
+               if e["label_id"] == an.placeholder_face_ids(an.FACE50)["moitrong"]["44"]][0]
+        self.assertNotEqual(p44["points"][1], 105.0)       # the broken point is gone
+        shapes, notes, _ = self.adapter(plain=self.mouth_broken(), plain_2x=self.mesh(shift=1),
+                                        refit=False)
+        self.assertNotIn(0, notes)                          # --no-refit keeps the first fit
+
+
+class FaceOrigins(unittest.TestCase):
+    """How a face was made survives the run: ledger "how" + ledger_notes.
+
+    Found on job 2010, 2026-11-20: the report after a second run showed the
+    first run's four head-crop faces as ok, because only the run in hand
+    left notes."""
+
+    def shape(self, sid, frame, x=10.0):
+        return {"id": sid, "frame": frame, "label_id": 5, "type": "skeleton",
+                "points": [], "occluded": False, "outside": False, "rotation": 0.0,
+                "source": "manual", "elements": [
+                    {"label_id": 51, "points": [x, 20.0], "outside": False, "occluded": False}]}
+
+    def book(self, shapes, how):
+        return {s["id"]: {"frame": s["frame"], "fp": ck.shape_fingerprint(s), "how": how}
+                for s in shapes}
+
+    def test_an_unedited_head_crop_face_stays_suspect(self):
+        s = [self.shape(1, 106), self.shape(2, 106)]
+        notes = an.ledger_notes(s, self.book(s, "head crop"))
+        self.assertEqual(notes[106][0][0], "suspect")
+        self.assertIn("head-crop pass in an earlier run", notes[106][0][1])
+
+    def test_an_edited_head_crop_face_drops_to_info(self):
+        s = [self.shape(1, 106), self.shape(2, 106)]
+        book = self.book(s, "head crop")
+        s[1]["elements"][0]["points"] = [11.0, 20.0]       # a reviewer moved one point
+        notes = an.ledger_notes(s, book)
+        self.assertEqual(notes[106][0][0], "info")
+        self.assertIn("edited since the push", notes[106][0][1])
+
+    def test_a_refit_is_info_and_no_how_is_nothing(self):
+        s = [self.shape(1, 99)]
+        self.assertEqual(an.ledger_notes(s, self.book(s, "refit from a 2x copy"))[99][0],
+                         ("info", "face was a refit from a 2x copy in an earlier run"))
+        plain = {1: {"frame": 99, "fp": ck.shape_fingerprint(s[0])}}
+        self.assertEqual(an.ledger_notes(s, plain), {})
+        self.assertEqual(an.ledger_notes(s, {}), {})
+
+    def test_push_writes_how_into_the_ledger(self):
+        import tempfile
+        from unittest import mock
+        state, get, patch = ManualSourceAndLedger.fake_server(None, [])
+        new = [ck.skeleton(5, 30, [ck.skeleton_element(51, 30, 1, 2)]),
+               ck.skeleton(5, 31, [ck.skeleton_element(51, 31, 3, 4)])]
+        with tempfile.TemporaryDirectory() as d, \
+                mock.patch.object(ck, "get", get), mock.patch.object(ck, "patch", patch):
+            path = ck.ledger_path("https://cvat.example", 2010, root=d)
+            ck.push_shapes("https://cvat.example", "t", 2010, new, source="manual",
+                           ledger=path, origins={31: "head crop"})
+            book = ck.load_ledger(path)
+        hows = {v["frame"]: v.get("how") for v in book.values()}
+        self.assertEqual(hows, {30: None, 31: "head crop"})
+
+    def test_the_adapter_records_the_origin_of_each_face(self):
+        t = TurnsAndRefit()
+        a_origins = {}
+        t.adapter(crop_on_turn=20.0, face_origins=a_origins)
+        self.assertEqual(a_origins, {0: "head crop"})
+        a_origins = {}
+        t.adapter(plain=t.mouth_broken(), plain_2x=t.mesh(shift=1), face_origins=a_origins)
+        self.assertEqual(a_origins, {0: "refit from a 2x copy"})
+        a_origins = {}
+        t.adapter(plain=t.mesh(), face_origins=a_origins)          # a clean plain face
+        self.assertEqual(a_origins, {})
+
+    def test_main_push_carries_the_origins_into_the_ledger(self):
+        import contextlib
+        import io
+        import os
+        import shutil
+        import tempfile
+        from unittest import mock
+        frames = [dict(f, load=lambda: None) for f in JobFrameNumbers._frames(30, 2)]
+        state, get, patch = ManualSourceAndLedger.fake_server(None, [])
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+
+        def adapter(fr, label_map, a):
+            an.origin(a, fr[1], "head crop")
+            return [ck.rectangle(label_map["car"], f["index"], 1, 1, 4, 4) for f in fr], {}
+        with mock.patch.object(an.ck, "token_for", lambda h, u: "t"), \
+                mock.patch.object(an.ck, "job_dimension", lambda h, t, j: "2d"), \
+                mock.patch.object(an.ck, "fetch_frames", lambda *a, **k: frames), \
+                mock.patch.object(an.ck, "label_ids", lambda h, t, j: {"car": 5}), \
+                mock.patch.object(an.ck, "get", get), \
+                mock.patch.object(an.ck, "patch", patch), \
+                mock.patch.object(an.ck, "verify_push", lambda h, t, j: "ok"), \
+                mock.patch.object(an.ck, "LEDGER_DIR", root), \
+                mock.patch.dict(an.ADAPTERS, {"bbox": adapter}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            an.main(["--task", "bbox", "--job", "1819", "--host", "http://localhost:8080",
+                     "--model", "yolo11n.pt", "--ensemble", "", "--push"])
+        book = ck.load_ledger(ck.ledger_path("http://localhost:8080", 1819, root=root))
+        self.assertEqual({v["frame"]: v.get("how") for v in book.values()},
+                         {30: None, 31: "head crop"})
+
+    def test_report_only_flags_an_earlier_head_crop_face_from_the_ledger(self):
+        import contextlib
+        import io
+        import os
+        import shutil
+        import tempfile
+        from unittest import mock
+        cov = CoverageReport()
+        held = cov.face(31)
+        for i, s in enumerate(held):
+            s["id"] = 700 + i
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        ck.save_ledger(ck.ledger_path("https://cvat.example", 1819, root=root),
+                       {s["id"]: {"frame": 31, "fp": ck.shape_fingerprint(s), "how": "head crop"}
+                        for s in held})
+        out = os.path.join(root, "cov.md")
+        with mock.patch.object(an.ck, "token_for", lambda h, u: "t"), \
+                mock.patch.object(an.ck, "get", cov.fake_job(held)), \
+                mock.patch.object(an.ck, "LEDGER_DIR", root), \
+                contextlib.redirect_stderr(io.StringIO()):
+            an.main(["--job", "1819", "--host", "https://cvat.example", "--report", out])
+        text = open(out, encoding="utf-8").read()
+        self.assertIn("1 suspect", text)
+        self.assertIn("head-crop pass in an earlier run", text)
 
 
 class HeadCropBox(unittest.TestCase):

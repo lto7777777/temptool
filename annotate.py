@@ -2247,6 +2247,52 @@ def face_rejection(pts, table, width, height):
     return None
 
 
+def face_apart(p1, p2, table):
+    """Mean distance between two candidate faces over the table's points, as a
+    share of their mean size. Under 0.10 they are the same face found twice."""
+    idx = sorted({i for m in table.values() for i in m.values()
+                  if i < len(p1) and i < len(p2)})
+    if not idx:
+        return float("inf")
+
+    def size(p):
+        xs, ys = [p[i][0] for i in idx], [p[i][1] for i in idx]
+        return max(max(xs) - min(xs), max(ys) - min(ys)) or 1.0
+    s = (size(p1) + size(p2)) / 2.0
+    return sum(math.dist(p1[i], p2[i]) for i in idx) / len(idx) / s
+
+
+def refit_face(pts, alternates, table, width, height, same=0.10):
+    """A better fit of the SAME face, or the face as it was.
+
+    `alternates` are (name, callable) pairs; each callable returns landmarks or
+    None and is only called while no better fit has been found, because each
+    one runs the model again. An alternate is taken only if it lands within
+    `same` of the face (so it is that face, not a passenger), breaks no shape
+    rule, and breaks fewer guideline rules. Measured on job 2010, 2026-11-19:
+    frames 99 and 102 were found by every setting at once (29 of 29 agreeing)
+    and only the default pass broke a rule; the 2x copy and the head crops
+    were clean. Returns (landmarks, name of the alternate used or None).
+    """
+    def rules(p):
+        return sum(1 for lv, _ in face_check(p, table, width, height) if lv == "suspect")
+    base = rules(pts)
+    if base == 0:
+        return pts, None
+    for name, make in alternates:
+        alt = make()
+        if not alt or face_apart(pts, alt, table) >= same:
+            continue
+        if face_rejection(alt, table, width, height) is None and rules(alt) < base:
+            return alt, name
+    return pts, None
+
+
+def crop_turns(spec):
+    """--crop-turns "20,40" -> [20.0, 40.0]; "" -> []. Each is tried both ways."""
+    return [abs(float(t)) for t in str(spec or "").split(",") if t.strip()]
+
+
 def driver_face(faces):
     """The one face to keep when a frame shows several.
 
@@ -2302,7 +2348,7 @@ def adapter_face_skeleton(frames, label_map, a):
         from ultralytics import YOLO
         head_model = YOLO(resolve_weights(a.head_model, a.trust_weights))
     shapes, totals = [], {}
-    faces = blank = rescued = extra = rejected = 0
+    faces = blank = rescued = extra = rejected = refits = 0
     extra_frames = []
     rescued_frames = []
     for f in frames:
@@ -2320,22 +2366,36 @@ def adapter_face_skeleton(frames, label_map, a):
         # fills a head crop even when it is a scrap of the whole frame. The
         # pose model is used only to say WHERE a head is; nothing it outputs
         # reaches the shapes.
+        from_crop = False
         if not faces_here and head_model is not None:
             for box, roll in _head_boxes(img, head_model, a):
-                found = _faces_in_crop(mp, det, img, box, roll)
-                if found and getattr(a, "rescue_check", True):
-                    # The gate. Measured on job 1819, 3 of 7 head-crop faces
-                    # were over half a face off; a face that breaks a
-                    # guideline rule is dropped rather than pushed, and the
-                    # frame stays on the report's list for a person.
-                    why = face_rejection(found[0], table, W, H)
-                    if why:
-                        rejected += 1
-                        note(a, f, "info", "a head-crop face was rejected: %s" % why)
-                        found = []
+                found = []
+                # The pose model's own tilt first, then fixed turns. Measured
+                # on job 2010: frame 94's head is tilted 11 degrees, under the
+                # 15-degree trigger, so the crop was never turned and no face
+                # was found; turned 20 or 40 degrees, 15 of 30 settings found
+                # the same rule-clean face.
+                for turn in [roll] + crop_turns(getattr(a, "crop_turns", "20,40")):
+                    got = _faces_in_crop(mp, det, img, box, turn,
+                                         min_roll=15.0 if turn == roll else 0.0)
+                    if got and getattr(a, "rescue_check", True):
+                        # The gate. Measured on job 1819, 3 of 7 head-crop
+                        # faces were over half a face off; a face that breaks
+                        # a shape rule is dropped rather than pushed, and the
+                        # frame stays on the report's list for a person.
+                        why = face_rejection(got[0], table, W, H)
+                        if why:
+                            rejected += 1
+                            note(a, f, "info", "a head-crop face was rejected: %s" % why)
+                            got = []
+                    if got:
+                        found = got
+                        break
                 if found:
                     faces_here.append(found[0])
                     rescued += 1
+                    from_crop = True
+                    origin(a, f, "head crop")
                 if len(faces_here) >= a.max_subjects:
                     break
             if faces_here:
@@ -2352,6 +2412,30 @@ def adapter_face_skeleton(frames, label_map, a):
             note(a, f, "info", "%d other face(s) left out: only the driver's "
                                "(largest) is labelled" % (len(faces_here) - 1))
             faces_here = [driver_face(faces_here)]
+        if faces_here and not from_crop and getattr(a, "refit", True):
+            def twice(img=img, W=W, H=H):
+                big = img.resize((W * 2, H * 2), Image.LANCZOS)
+                r2 = det.detect(mp.Image(image_format=mp.ImageFormat.SRGB,
+                                         data=np.array(big)))
+                g2 = getattr(r2, "face_landmarks", None) or []
+                return driver_face([[(lm.x * W, lm.y * H) for lm in g] for g in g2])
+
+            def crops(img=img):
+                for box, roll in (_head_boxes(img, head_model, a)
+                                  if head_model is not None else []):
+                    got = _faces_in_crop(mp, det, img, box, roll)
+                    if got:
+                        return got[0]
+                return None
+            new, how = refit_face(faces_here[0], [("a 2x copy", twice),
+                                                  ("a head crop", crops)], table, W, H)
+            if how:
+                faces_here[0] = new
+                refits += 1
+                origin(a, f, "refit from %s" % how)
+                note(a, f, "info", "face refitted from %s: the first fit broke a "
+                                   "guideline rule, this one is the same face and "
+                                   "breaks fewer" % how)
         for pts in faces_here:
             faces += 1
             for lab in sorted(table):
@@ -2383,6 +2467,10 @@ def adapter_face_skeleton(frames, label_map, a):
     if rejected:
         print("  %d head-crop face(s) broke a guideline rule and were dropped "
               "(--no-rescue-check keeps them)" % rejected, file=sys.stderr)
+    if refits:
+        print("  %d face(s) refitted: a 2x copy or head crop gave the same face "
+              "with fewer guideline rules broken (--no-refit keeps the first fit)"
+              % refits, file=sys.stderr)
     if rescued:
         print("  %d face(s) on %d frame(s) came from the head-crop pass and "
               "are the ones to review first: %s"
@@ -2546,6 +2634,37 @@ def note(a, frame, level, text):
         book.setdefault(ck.frame_number(frame), []).append((level, text))
 
 
+def origin(a, frame, how):
+    """Record how this frame's face was made, for the push ledger."""
+    book = getattr(a, "face_origins", None)
+    if book is not None:
+        book[ck.frame_number(frame)] = how
+
+
+def ledger_notes(shapes, book):
+    """Notes for --report from the push ledger: frames whose face an EARLIER
+    run made by head crop or refit. A head-crop face nobody has edited since
+    the push stays suspect; once edited, a person has had their hands on it
+    and it drops to an info line. Pure."""
+    seen = {}
+    for s in shapes:
+        rec = book.get(s.get("id"))
+        if not rec or not rec.get("how"):
+            continue
+        how, edited = seen.get(s.get("frame"), (rec["how"], False))
+        seen[s.get("frame")] = (how, edited or rec.get("fp") != ck.shape_fingerprint(s))
+    out = {}
+    for frame, (how, edited) in seen.items():
+        if how == "head crop" and not edited:
+            out[frame] = [("suspect", "face came from the head-crop pass in an earlier "
+                                      "run and nobody has edited it since")]
+        else:
+            out[frame] = [("info", "face %s in an earlier run%s"
+                           % ("came from the head-crop pass" if how == "head crop" else
+                              "was a " + how, "; edited since the push" if edited else ""))]
+    return out
+
+
 def placeholder_joint_ids():
     """Sublabel ids for an offline skeleton run, where no job supplies them."""
     return {n: 10000 + i for i, n in enumerate(COCO17)}
@@ -2595,6 +2714,13 @@ def job_report_inputs(host, token, job_id):
 
 def write_report(a, frames, labels, shapes, task=None, notes=None, proposed=()):
     """Judge every frame, write the report to a.report, print one summary line."""
+    notes = dict(notes or {})
+    if a.job:
+        # Earlier runs' head-crop and refit faces, from the push ledger. A
+        # frame this run already noted keeps this run's notes, which are newer.
+        for frame, extra in ledger_notes(shapes, ck.load_ledger(
+                ck.ledger_path(a.host, a.job))).items():
+            notes.setdefault(frame, extra)
     rows = framecheck.frame_rows(frames, shapes, labels, notes, proposed)
     link = None
     if task and a.job:
@@ -2917,6 +3043,15 @@ def main(argv=None):
                         "model locates. Off by default because it can only "
                         "add faces, and an added face is the one most worth "
                         "reviewing; the run names the frames it came from")
+    p.add_argument("--crop-turns", default="20,40", metavar="LIST",
+                   help="faceskel: angles (both ways) to turn a head crop when "
+                        "it finds no face upright, whatever tilt the pose model "
+                        "saw. \"\" turns only by the pose model's tilt, as before")
+    p.add_argument("--no-refit", dest="refit", action="store_false",
+                   help="faceskel: keep the first fit of a face even when it "
+                        "breaks a guideline rule. By default a 2x copy and the "
+                        "head crops are tried, and the same face with fewer "
+                        "rules broken is used instead")
     p.add_argument("--no-rescue-check", dest="rescue_check", action="store_false",
                    help="faceskel: keep head-crop faces that break a guideline "
                         "rule. By default they are dropped, because on job "
@@ -3141,6 +3276,7 @@ def main(argv=None):
     print("task %s | shape %s | model %s | %d frames"
           % (a.task, spec["shape"], a.model, len(frames)), file=sys.stderr)
     t0 = time.time()
+    a.face_origins = {}
     if a.report:
         a.frame_notes = {}
     shapes, totals = ADAPTERS[a.task](frames, label_map, a)
@@ -3191,7 +3327,8 @@ def main(argv=None):
         else:
             n = ck.push_shapes(a.host, token, a.job, shapes, frames=job_frames,
                                source=a.source,
-                               ledger=ck.ledger_path(a.host, a.job))
+                               ledger=ck.ledger_path(a.host, a.job),
+                               origins=a.face_origins)   # keyed by CVAT frame number
         print("pushed %d %ss into job %d" % (n, noun, a.job), file=sys.stderr)
         print("server says: %s" % ck.verify_push(a.host, token, a.job), file=sys.stderr)
     elif a.push:

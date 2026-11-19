@@ -1157,7 +1157,7 @@ def save_ledger(path, ledger):
 
 
 def push_shapes(host, token, job_id, shapes, frames=None, source=None,
-                ledger=None):
+                ledger=None, origins=None):
     """Additive write, the same call the CVAT editor makes when you hit Save.
 
     `frames` is the job's full frame list from fetch_frames: shapes are
@@ -1193,7 +1193,13 @@ def push_shapes(host, token, job_id, shapes, frames=None, source=None,
                   % (len(shapes), len(made), job_id, len(made)), file=sys.stderr)
         book = load_ledger(ledger)
         for s in made:
-            book[int(s["id"])] = {"frame": s.get("frame"), "fp": shape_fingerprint(s)}
+            rec = {"frame": s.get("frame"), "fp": shape_fingerprint(s)}
+            # How the face on this frame was made ("head crop", "refit from a
+            # 2x copy"), so a later --report can still flag it; only the
+            # notes of the run in hand reach a report otherwise.
+            if origins and s.get("frame") in origins:
+                rec["how"] = origins[s.get("frame")]
+            book[int(s["id"])] = rec
         save_ledger(ledger, book)
     return len(shapes)
 

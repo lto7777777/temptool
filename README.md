@@ -64,6 +64,27 @@ sideways onto the cheek: that face still passes every rule.
 
 A contrast-boosted retry was measured and found no new faces, so it isn't in the tool.
 
+**More faceskel changes (2026-11-20, from a sweep of job 2010's six problem frames):**
+
+- **Turned head crops.** If a head crop finds no face at the tilt the pose model saw, the
+  tool tries it turned by ±20° and then ±40°. Every face this finds still goes through the
+  gate. On job 2010, frame 94's head was tilted only 11°, which is under the old 15° trigger,
+  so the crop was never turned and no face was found. Turned by 20° or 40°, the crop gave a
+  face that broke no rules, and 15 of 30 sweep settings found the same face. Use
+  `--crop-turns ""` to turn this off.
+- **Refit.** If a face from the normal pass breaks any guideline rule, the tool tries a 2x
+  copy of the frame and then the head crops. It switches to the new fit only when all three
+  hold: it's the **same face** (points within 10% of the face's size), it breaks no shape
+  rule, and it breaks fewer rules than the first fit. Frames 99 and 102 came out clean this
+  way. Use `--no-refit` to keep the first fit.
+- **Face origin in the ledger.** Each push now records how each frame's face was made, as
+  "head crop" or "refit from …". `--report` reads that back, so a head-crop face from an
+  earlier run keeps its suspect flag until someone edits it in CVAT. After an edit, the
+  flag drops to an info line. Before this change, a second run's report showed the first
+  run's head-crop faces as ok.
+
+These numbers come from one job and six frames. Treat them as evidence, not a benchmark.
+
 `--dry-run` runs the model, validates every shape, and prints what *would* be written.
 It overrides `--push` and `--clear` rather than combining with them, so a dry run cannot
 change the server. A test reads `main()` and fails if either write path is ever moved
