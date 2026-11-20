@@ -799,7 +799,33 @@ def job_label_name(raw, label_map):
     mapped = to_bdd_name(raw)
     if mapped in label_map:
         return mapped
-    return raw if raw in label_map else mapped
+    if raw in label_map:
+        return raw
+    # Same name, other spelling. fix() turns COCO's "traffic light" into the
+    # Cityscapes "traffic_light", and BDD100K jobs spell it with a space, so
+    # until 2026-11-20 every traffic light on such a job matched no label and
+    # was dropped. Found on the Day 11 lots: yolo11n scored the lights at an
+    # intersection 0.62 and 0.47 and none reached the output.
+    for name in (mapped, raw):
+        twin = label_twin(name)
+        if twin in label_map:
+            return twin
+    return mapped
+
+
+def label_twin(name):
+    """The same label with spaces and underscores exchanged. Pure."""
+    return name.replace("_", " ") if "_" in name else name.replace(" ", "_")
+
+
+def both_spellings(names):
+    """A set of label names widened with each one's twin, so "traffic light"
+    in --classes also selects "traffic_light". Pure."""
+    out = set()
+    for n in names:
+        out.add(n)
+        out.add(label_twin(n))
+    return out
 
 
 def iou(a, b):
@@ -1105,6 +1131,43 @@ def ensure_litert_model(kind):
     return dest
 
 
+# TwinLiteNet's area head is blocky: its edges come out in steps of about
+# 8 px at the model's 640x360, and tracing them pixel by pixel gave polygons
+# that looked like staircases. Each region's own mask is therefore blurred and
+# cut again at one half, which rounds the steps and leaves a straight edge
+# where it was, and the outline is simplified at 0.003 of its length.
+#
+# The blur is PER REGION on purpose. The first version blurred the whole
+# score map, and regress.py caught it at once: on the dashcam fixture the ego
+# lane and its two neighbours are separated only by the lane lines, a few
+# pixels wide, so they fused into one region and the direct/alternative split
+# was gone (3 areas became 1).
+#
+# MEASURED 2026-11-20 through this adapter on 13 road photos (dashcam frames
+# and the owner's own lots): 3155 vertices -> 421, stair treads (axis-aligned
+# edges under 12 px) 1214 -> 55, the same regions on 12 of the 13 (an aerial
+# street shot lost one blocky patch that fell under --min-area once rounded),
+# and the new areas overlap the old ones by 0.959 on average, 0.882 at worst.
+# --area-blur 0 --area-epsilon 0.0007 restores the old outlines exactly.
+DEFAULT_AREA_BLUR = 3.0
+DEFAULT_AREA_EPSILON = 0.003
+
+
+def smooth_region(region, sigma):
+    """One region's boolean mask with its blocky edge rounded. Pure.
+
+    A Gaussian blur of the 0/1 mask cut at one half: a straight edge stays
+    where it was, a staircase becomes the line through its steps, and the
+    region never grows past the midpoint of a gap to its neighbour, so two
+    regions a lane line apart stay two. sigma 0 returns the mask untouched.
+    """
+    region = np.asarray(region, dtype=bool)
+    if not sigma or sigma <= 0:
+        return region
+    soft = cv2.GaussianBlur(region.astype(np.float32), (0, 0), float(sigma))
+    return soft > 0.5
+
+
 def adapter_drivable(frames, label_map, a):
     """Drivable area from TwinLiteNet, split into direct and alternative.
 
@@ -1138,6 +1201,9 @@ def adapter_drivable(frames, label_map, a):
         da = it.get_tensor(outs[0]["index"])[0]
         mask_small = da.argmax(0).astype(np.uint8)
         mask = cv2.resize(mask_small, (W, H), interpolation=cv2.INTER_NEAREST)
+        # The blur is given at the model's 640-wide scale, so it means the
+        # same thing on a 640 px photo and a 1920 px one.
+        sigma = getattr(a, "area_blur", DEFAULT_AREA_BLUR) * W / 640.0
 
         n_cc, cc = cv2.connectedComponents(mask)
         # n_cc counts the background, so n_cc == 2 is exactly one real region.
@@ -1178,7 +1244,8 @@ def adapter_drivable(frames, label_map, a):
             name = "area/direct" if comp == ego else "area/alternative"
             if a.wanted and name not in a.wanted:
                 continue
-            for pts in mask_to_polygons(cc == comp, a.min_area, a.epsilon):
+            for pts in mask_to_polygons(smooth_region(cc == comp, sigma), a.min_area,
+                                        getattr(a, "area_epsilon", DEFAULT_AREA_EPSILON)):
                 shapes.append(ck.polygon(label_map[name], f["index"], pts))
                 totals[name] = totals.get(name, 0) + 1
                 n += 1
@@ -2808,7 +2875,8 @@ DEFAULT_JUDGED = ("bbox",)
 def resolve_options(a, spec):
     """Fill in the values derived from the registry and the raw flags. Pure."""
     a.model = a.model or spec["default_model"]
-    a.wanted = {c.strip() for c in a.classes.split(",")} if a.classes else None
+    a.wanted = (both_spellings(c.strip() for c in a.classes.split(","))
+                if a.classes else None)
     if a.ensemble is None and getattr(a, "task", None) in DEFAULT_JUDGED:
         # A judge that IS the primary model can only agree with it, which
         # would confirm every box and review none. Leave it out instead.
@@ -2976,10 +3044,19 @@ def main(argv=None):
                    help="bbox ensemble: IoU at which a judge box counts as the same object")
     p.add_argument("--min-area", type=float, default=200.0, help="seg only: drop small blobs")
     p.add_argument("--epsilon", type=float, default=DEFAULT_EPSILON,
-                   help="seg/drivable: polygon simplification as a fraction of the "
+                   help="seg: polygon simplification as a fraction of the "
                         "outline's length. Default 0.0007: measured a third less "
                         "export error than 0.0015 for 38%% more vertices; raise it "
-                        "for lighter polygons")
+                        "for lighter polygons. drivable has --area-epsilon")
+    p.add_argument("--area-blur", type=float, default=DEFAULT_AREA_BLUR, metavar="SIGMA",
+                   help="drivable: round each area's blocky edge (sigma in px at "
+                        "the model's 640 px width). 0 keeps the raw blocks. See "
+                        "DEFAULT_AREA_BLUR for the measurement")
+    p.add_argument("--area-epsilon", type=float, default=DEFAULT_AREA_EPSILON,
+                   metavar="FRAC",
+                   help="drivable: polygon simplification as a fraction of the "
+                        "outline's length; areas are large and smooth, so this "
+                        "sits above --epsilon")
     p.add_argument("--ignore-bottom", type=float, default=0.0, metavar="FRAC",
                    help="leave the bottom FRAC unlabelled, for the dashboard or "
                         "bonnet. Only two tasks honour it and they differ: seg "

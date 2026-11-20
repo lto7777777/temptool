@@ -404,11 +404,13 @@ class Dependencies(unittest.TestCase):
                   encoding="utf-8") as fh:
             cls.req = fh.read()
         local = {"annotate", "cvatkit", "localcheck", "localcheck3d",
-                 "pcd3d", "test_geometry", "demo", "guide", "framecheck"}
+                 "pcd3d", "test_geometry", "demo", "guide", "framecheck",
+                 "roadscene", "demo_day11", "demo_day11_ui"}
         cls.third_party = set()
         for name in ("annotate.py", "cvatkit.py", "localcheck.py",
                      "localcheck3d.py", "pcd3d.py", "test_geometry.py", "guide.py",
-                     "framecheck.py"):
+                     "framecheck.py", "roadscene.py", "demo_day11.py",
+                     "demo_day11_ui.py"):
             path = os.path.join(cls.here, name)
             with open(path, encoding="utf-8") as fh:
                 tree = ast.parse(fh.read(), name)
@@ -4387,6 +4389,565 @@ class FaceOrigins(unittest.TestCase):
         text = open(out, encoding="utf-8").read()
         self.assertIn("1 suspect", text)
         self.assertIn("head-crop pass in an earlier run", text)
+
+
+class LabelSpellings(unittest.TestCase):
+    """One label, two spellings: "traffic light" and "traffic_light".
+
+    Found on 2026-11-20. fix() gives a COCO traffic light the Cityscapes
+    spelling, BDD100K jobs and the Day 11 demo ask for it with a space, and
+    every light the detector found was dropped on the way out.
+    """
+
+    def test_job_label_name_finds_the_other_spelling(self):
+        self.assertEqual(an.job_label_name("traffic_light", {"traffic light": 9}),
+                         "traffic light")
+        self.assertEqual(an.job_label_name("traffic light", {"traffic_light": 9}),
+                         "traffic_light")
+        # the exact spelling still wins when a job has both
+        both = {"traffic light": 1, "traffic_light": 2}
+        self.assertEqual(an.job_label_name("traffic_light", both), "traffic_light")
+        # a renamed COCO class gets the same treatment: stop sign -> traffic sign
+        self.assertEqual(an.job_label_name("stop sign", {"traffic_sign": 4}),
+                         "traffic_sign")
+        # and a class the job really lacks is still one the caller rejects
+        self.assertNotIn(an.job_label_name("traffic_light", {"car": 1}), {"car": 1})
+
+    def test_label_twin_and_both_spellings(self):
+        self.assertEqual(an.label_twin("traffic light"), "traffic_light")
+        self.assertEqual(an.label_twin("traffic_light"), "traffic light")
+        self.assertEqual(an.label_twin("car"), "car")
+        self.assertEqual(an.both_spellings(["traffic sign", "car"]),
+                         {"traffic sign", "traffic_sign", "car"})
+
+    def test_the_classes_flag_selects_either_spelling(self):
+        import types
+        a = types.SimpleNamespace(model="m", classes="traffic light, car",
+                                  ensemble="", task="bbox")
+        an.resolve_options(a, {"default_model": "m"})
+        self.assertEqual(a.wanted, {"traffic light", "traffic_light", "car"})
+
+    def _detect(self, label_map, wanted):
+        import contextlib
+        import io
+        import sys
+        import types
+        from unittest import mock
+
+        class Box:
+            def __init__(self, cls, xyxy):
+                self.cls, self.xyxy, self.conf = cls, [xyxy], 0.9
+
+        class Yolo:
+            names = {0: "traffic light", 1: "stop sign", 2: "car"}
+
+            def __init__(self, weights):
+                pass
+
+            def predict(self, img, conf=0.25, verbose=False):
+                return [types.SimpleNamespace(boxes=[Box(0, [10, 10, 20, 30]),
+                                                     Box(1, [40, 10, 60, 30]),
+                                                     Box(2, [70, 40, 120, 80])])]
+        ul = types.ModuleType("ultralytics")
+        ul.YOLO = Yolo
+        a = types.SimpleNamespace(model="m.pt", trust_weights=False, ensemble=[],
+                                  wanted=wanted, conf=0.25, iou_match=0.5,
+                                  min_agreement=0.0)
+        frames = [{"index": 0, "name": "f.png", "width": 160, "height": 100,
+                   "load": lambda: np.zeros((100, 160, 3), np.uint8)}]
+        with mock.patch.dict(sys.modules, {"ultralytics": ul}), \
+                mock.patch.object(an, "resolve_weights", lambda w, t: w), \
+                contextlib.redirect_stderr(io.StringIO()):
+            shapes, totals = an.adapter_bbox(frames, label_map, a)
+        return sorted(s["label_id"] for s in shapes)
+
+    def test_bbox_keeps_a_light_on_a_job_that_spells_it_with_a_space(self):
+        self.assertEqual(self._detect({"traffic light": 1, "traffic sign": 2}, None), [1, 2])
+
+    def test_bbox_keeps_a_light_when_the_wanted_set_has_both_spellings(self):
+        # the Day 11 demo's situation: a label map holding BOTH spellings
+        labels = {"traffic_light": 7, "traffic light": 8, "traffic sign": 9, "car": 3}
+        self.assertEqual(self._detect(labels, an.both_spellings({"traffic light",
+                                                                  "traffic sign"})), [7, 9])
+        # asking with one spelling only is what lost every light
+        self.assertEqual(self._detect(labels, {"traffic light", "traffic sign"}), [9])
+
+
+class AreaSmoothing(unittest.TestCase):
+    """smooth_region and the drivable adapter's use of it.
+
+    The staircase and the two-regions case are the two things that went wrong
+    on real frames: polygons that looked like stairs, and a first fix that
+    fused the ego lane with its neighbours.
+    """
+
+    def stairs(self):
+        """A region whose top edge climbs in 8 px steps."""
+        m = np.zeros((360, 640), bool)
+        for j in range(28):
+            m[200 + 4 * j:, 200 + 8 * j:208 + 8 * j] = True
+        return m
+
+    def test_sigma_zero_is_the_mask_itself(self):
+        m = self.stairs()
+        self.assertTrue(np.array_equal(an.smooth_region(m, 0), m))
+
+    def test_a_straight_edge_stays_where_it_was(self):
+        m = np.zeros((60, 80), bool)
+        m[:, :40] = True
+        s = an.smooth_region(m, 3.0)
+        self.assertTrue(s[30, 39])
+        self.assertFalse(s[30, 40])
+
+    def test_two_regions_a_lane_line_apart_stay_two(self):
+        a = np.zeros((60, 100), bool)
+        b = np.zeros((60, 100), bool)
+        a[:, 10:41] = True                      # ends at column 40
+        b[:, 44:80] = True                      # starts at column 44
+        sa, sb = an.smooth_region(a, 3.0), an.smooth_region(b, 3.0)
+        self.assertFalse((sa & sb).any())
+        self.assertFalse(sa[:, 41:].any())      # neither grows into the gap
+        self.assertFalse(sb[:, :44].any())
+
+    def test_a_staircase_loses_its_treads_and_keeps_its_area(self):
+        m = self.stairs()
+        old = an.mask_to_polygons(m, 200, an.DEFAULT_EPSILON)
+        new = an.mask_to_polygons(an.smooth_region(m, an.DEFAULT_AREA_BLUR), 200,
+                                  an.DEFAULT_AREA_EPSILON)
+        self.assertEqual((len(old), len(new)), (1, 1))
+        self.assertGreater(len(old[0]), 40)             # one vertex pair per step
+        self.assertLess(len(new[0]), len(old[0]) // 4)
+        area = float(an.smooth_region(m, an.DEFAULT_AREA_BLUR).sum())
+        self.assertAlmostEqual(area / float(m.sum()), 1.0, delta=0.03)
+
+    def _adapter(self, **kw):
+        import contextlib
+        import io
+        import sys
+        import types
+        from unittest import mock
+        scores = np.zeros((2, 360, 640), np.float32)
+        scores[0] = 1.0
+        ego = self.stairs()                              # reaches the bottom centre
+        other = np.zeros((360, 640), bool)
+        other[220:, 430:600] = True                      # 6 px right of the ego region
+        scores[1][ego | other] = 3.0
+
+        class Interp:
+            def __init__(self, model_path=None):
+                pass
+
+            def allocate_tensors(self):
+                pass
+
+            def get_input_details(self):
+                return [{"index": 0}]
+
+            def get_output_details(self):
+                return [{"index": 1}, {"index": 2}]
+
+            def set_tensor(self, index, value):
+                pass
+
+            def invoke(self):
+                pass
+
+            def get_tensor(self, index):
+                return scores[None]
+        pkg = types.ModuleType("ai_edge_litert")
+        mod = types.ModuleType("ai_edge_litert.interpreter")
+        mod.Interpreter = Interp
+        a = types.SimpleNamespace(min_area=200.0, wanted=None, epsilon=an.DEFAULT_EPSILON)
+        for k, v in kw.items():
+            setattr(a, k, v)
+        frames = [{"index": 0, "name": "f.png", "width": 640, "height": 360,
+                   "load": lambda: np.zeros((360, 640, 3), np.uint8)}]
+        with mock.patch.dict(sys.modules, {"ai_edge_litert": pkg,
+                                           "ai_edge_litert.interpreter": mod}), \
+                mock.patch.object(an, "ensure_litert_model", lambda kind: "x"), \
+                contextlib.redirect_stderr(io.StringIO()):
+            shapes, totals = an.adapter_drivable(
+                frames, {"area/direct": 1, "area/alternative": 2}, a)
+        return shapes, totals
+
+    def test_the_adapter_smooths_each_region_and_keeps_them_apart(self):
+        raw, raw_totals = self._adapter(area_blur=0.0, area_epsilon=an.DEFAULT_EPSILON)
+        new, new_totals = self._adapter()
+        self.assertEqual(raw_totals, {"area/direct": 1, "area/alternative": 1})
+        self.assertEqual(new_totals, raw_totals)         # still two regions, same split
+        count = lambda shapes: sum(len(s["points"]) // 2 for s in shapes)  # noqa: E731
+        self.assertLess(count(new), count(raw) // 4)
+        # both halves of the fix do work: the blur alone leaves more points
+        # than the blur with the area's own simplification
+        blur_only, _ = self._adapter(area_epsilon=an.DEFAULT_EPSILON)
+        self.assertLess(count(new), count(blur_only))
+
+
+class RoadSceneChecks(unittest.TestCase):
+    """roadscene.py on synthetic pictures whose answer is known by construction."""
+
+    W, H = 400, 300
+
+    def road(self, grey=70):
+        return np.full((self.H, self.W, 3), grey, np.uint8), np.ones((self.H, self.W), bool)
+
+    def judge(self, bgr, road, pts):
+        import cv2
+        import roadscene as rs
+        ev = rs.lane_evidence(cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB), road, pts)
+        return ev, rs.lane_verdict(ev), rs.paint_colour(ev)
+
+    def test_a_white_line_and_a_yellow_line_are_kept_with_their_colour(self):
+        import cv2
+        for bgr_colour, name in (((235, 235, 235), "white"), ((0, 200, 230), "yellow")):
+            bgr, road = self.road()
+            cv2.line(bgr, (100, 280), (180, 60), bgr_colour, 5)
+            ev, verdict, colour = self.judge(bgr, road, [(100, 280), (140, 170), (180, 60)])
+            self.assertEqual((verdict, colour), ("keep", name))
+            self.assertGreater(ev["painted"], 0.9)
+            self.assertEqual(ev["both"], 1.0)
+
+    def test_a_line_across_the_road_is_a_cross_line(self):
+        import cv2
+        bgr, road = self.road()
+        cv2.line(bgr, (50, 150), (350, 154), (235, 235, 235), 5)
+        self.assertEqual(self.judge(bgr, road, [(50, 150), (350, 154)])[1], "cross")
+
+    def test_a_speck_is_too_short(self):
+        import cv2
+        bgr, road = self.road()
+        cv2.line(bgr, (100, 100), (102, 103), (235, 235, 235), 3)
+        self.assertEqual(self.judge(bgr, road, [(100, 100), (102, 103)])[1], "short")
+
+    def test_a_kerb_is_an_edge_but_a_painted_edge_line_is_kept(self):
+        import cv2
+        for grey, want in ((95, "edge"), (235, "keep")):
+            bgr, road = self.road()
+            road[:, 200:] = False                        # nothing drivable right of x=200
+            cv2.line(bgr, (199, 290), (199, 40), (grey, grey, grey), 5)
+            ev, verdict, _ = self.judge(bgr, road, [(199, 290), (199, 40)])
+            self.assertLess(ev["both"], 0.5)
+            self.assertEqual(verdict, want, grey)
+
+    def test_bare_road_has_no_paint_and_a_third_painted_is_weak(self):
+        import cv2
+        bgr, road = self.road()
+        self.assertEqual(self.judge(bgr, road, [(300, 290), (280, 110)])[1], "nopaint")
+        for y in (280, 200, 130):                        # three 14 px dashes in 180 px
+            cv2.line(bgr, (250, y), (250, y - 14), (235, 235, 235), 5)
+        ev, verdict, _ = self.judge(bgr, road, [(250, 290), (250, 110)])
+        self.assertEqual(verdict, "weak")
+        self.assertTrue(0.15 <= ev["painted"] < 0.40, ev["painted"])
+
+    def test_the_verdict_boundaries(self):
+        import roadscene as rs
+        base = {"angle": 45.0, "length": 0.2, "both": 1.0, "painted": 0.9,
+                "contrast": 90.0, "shift": 0.0}
+        cases = [({"angle": 6.9}, "cross"), ({"angle": 7.1}, "keep"),
+                 ({"length": 0.011}, "short"), ({"length": 0.013}, "keep"),
+                 ({"both": 0.49, "contrast": 39.0}, "edge"),
+                 ({"both": 0.49, "contrast": 41.0}, "keep"),
+                 ({"both": 0.49, "contrast": None}, "edge"),
+                 ({"both": 0.51, "contrast": 10.0, "painted": 0.9}, "keep"),
+                 ({"painted": 0.14}, "nopaint"), ({"painted": 0.16}, "weak"),
+                 ({"painted": 0.39}, "weak"), ({"painted": 0.41}, "keep")]
+        for change, want in cases:
+            self.assertEqual(rs.lane_verdict(dict(base, **change)), want, change)
+        self.assertEqual(rs.paint_colour(dict(base, shift=None)), "other")
+        self.assertEqual(rs.paint_colour(dict(base, shift=8.4)), "white")
+        self.assertEqual(rs.paint_colour(dict(base, shift=8.6)), "yellow")
+        self.assertEqual(set(rs.REASONS), set(rs.VERDICTS) - {"keep"})
+
+    def test_class_boxes_drop_specks_and_merge_keeps_only_new_objects(self):
+        import roadscene as rs
+        sem = np.zeros((60, 80), np.uint8)
+        sem[10:18, 20:30] = 7                            # 10 wide, 8 tall
+        sem[40:43, 50:53] = 7                            # a 3 px speck
+        self.assertEqual(rs.class_boxes(sem, 7), [[20.0, 10.0, 30.0, 18.0]])
+        self.assertEqual(rs.class_boxes(sem, 7, min_side=2, min_px=4),
+                         [[20.0, 10.0, 30.0, 18.0], [50.0, 40.0, 53.0, 43.0]])
+        primary = [[10, 10, 30, 30]]
+        extra = [[12, 12, 28, 28],                       # inside a primary box
+                 [100, 100, 120, 120],                   # new
+                 [101, 101, 119, 119],                   # the same new object again
+                 [26, 26, 60, 60]]                       # overlaps a corner only
+        self.assertEqual(rs.merge_boxes(primary, extra),
+                         [[100, 100, 120, 120], [26, 26, 60, 60]])
+        self.assertEqual(primary, [[10, 10, 30, 30]])
+        # a tight box well inside a loose one overlaps it by 1% and is still
+        # the same object: that is what the centre rule is for
+        self.assertEqual(rs.merge_boxes([[10, 10, 110, 110]], [[50, 50, 60, 60]]), [])
+        self.assertEqual(rs.merge_boxes([[50, 50, 60, 60]], [[10, 10, 110, 110]]), [])
+        self.assertEqual(rs.scale_boxes([[10, 20, 30, 40]], 0.5, 0.25), [[5.0, 5.0, 15.0, 10.0]])
+
+    def test_second_opinion_is_the_share_of_agreeing_pixels(self):
+        import roadscene as rs
+        sem = np.zeros((40, 40), np.uint8)
+        other = np.zeros((40, 40), np.uint8)
+        sem[10:20, 10:20] = 7
+        other[10:20, 10:15] = 7                          # half of them
+        self.assertAlmostEqual(rs.second_opinion([10, 10, 20, 20], sem, other, 7), 0.5)
+        self.assertEqual(rs.second_opinion([25, 25, 35, 35], sem, other, 7), 0.0)
+        self.assertEqual(rs.second_opinion([10, 10, 20, 20], sem, sem, 7), 1.0)
+
+
+class Day11Demo(unittest.TestCase):
+    """demo_day11.run_adapters end to end, with fake models and a fake scene.
+
+    Frame 0 holds one real lane line, one crosswalk bar, one line on bare
+    road and one line a third painted; a detector light and sign; segmenter
+    pixels for a second light, a sign both segmenters see and a sign only one
+    sees. Frame 1 has no area from the lane model, so the segmenter's road
+    stands in.
+    """
+
+    W, H = 400, 300
+
+    def build(self):
+        import cv2
+        import demo
+        import demo_day11 as d11
+        from PIL import Image
+        bgr = np.full((self.H, self.W, 3), 70, np.uint8)
+        cv2.line(bgr, (120, 290), (180, 120), (235, 235, 235), 5)      # the real line
+        cv2.line(bgr, (60, 200), (340, 202), (235, 235, 235), 5)       # a crosswalk bar
+        for y in (280, 170, 130):                                      # a third painted
+            cv2.line(bgr, (250, y), (250, y - 14), (235, 235, 235), 5)
+        pics = [Image.fromarray(bgr[:, :, ::-1].copy()),
+                Image.fromarray(np.full((self.H, self.W, 3), 70, np.uint8))]
+        frames = [{"index": i, "name": "f%d.png" % i, "width": self.W, "height": self.H,
+                   "load": (lambda p=p: p)} for i, p in enumerate(pics)]
+        base = np.full((self.H, self.W), 2, np.uint8)                  # building
+        base[100:] = d11.ROAD
+        base[20:32, 200:210] = d11.LIGHT                               # a second light
+        base[22:42, 301:311] = d11.LIGHT                               # the detector's own
+        base[40:60, 120:140] = d11.SIGN                                # both models
+        base[40:60, 160:180] = d11.SIGN                                # this model only
+        other = base.copy()
+        other[40:60, 160:180] = 2
+
+        def reader(m):
+            return lambda im: cv2.resize(m, im.size, interpolation=cv2.INTER_NEAREST)
+        seen = {}
+
+        def lane(fr, label_map, a):
+            return [ck.polyline(1, 0, p) for p in (
+                [(120, 290), (150, 205), (180, 120)], [(60, 201), (200, 201), (340, 202)],
+                [(300, 290), (280, 110)], [(250, 290), (250, 110)])], {}
+
+        def area(fr, label_map, a):
+            return [ck.polygon(demo.PROBE["area/direct"], 0,
+                               [(40, 299), (360, 299), (300, 100), (100, 100)])], {}
+
+        def bbox(fr, label_map, a):
+            seen["wanted"] = set(a.wanted)
+            return [ck.rectangle(demo.PROBE["traffic_light"], 0, 300, 20, 312, 44),
+                    ck.rectangle(demo.PROBE["traffic sign"], 0, 50, 30, 70, 50)], {}
+        return d11, frames, reader(base), reader(other), \
+            {"lane": lane, "drivable": area, "bbox": bbox}, seen
+
+    def run_demo(self, scene=True, bonnet=0.0, areas=None):
+        import contextlib
+        import io
+        from unittest import mock
+        d11, frames, sem_fn, judge_fn, fakes, seen = self.build()
+        if areas is not None:
+            fakes["drivable"] = lambda fr, label_map, a: (areas, {})
+        with mock.patch.dict(an.ADAPTERS, fakes), \
+                mock.patch.object(d11, "load_scene", lambda model=None: sem_fn), \
+                mock.patch.object(d11, "load_judge", lambda *a: judge_fn), \
+                contextlib.redirect_stderr(io.StringIO()):
+            rows = d11.run_adapters(frames, bonnet=bonnet, scene=scene)
+        return d11, frames, rows, seen
+
+    def of(self, rows, frame, label):
+        return [r for r in rows if r[0] == frame and r[1] == label]
+
+    def test_the_detector_is_asked_for_both_spellings(self):
+        _, _, _, seen = self.run_demo()
+        self.assertIn("traffic_light", seen["wanted"])
+        self.assertIn("traffic light", seen["wanted"])
+
+    def test_lanes_are_checked_and_only_real_ones_compete_for_position(self):
+        d11, frames, rows, _ = self.run_demo()
+        lanes = self.of(rows, 0, "lane")
+        self.assertEqual(len(lanes), 2)
+        real = [r for r in lanes if "WEAK" not in r[4]][0]
+        weak = [r for r in lanes if "WEAK" in r[4]][0]
+        self.assertEqual((real[2]["position"], real[2]["color"]), ("L1", "white"))
+        self.assertEqual(weak[2]["position"], "other")
+        self.assertEqual(sorted(d[1] for d in rows.dropped), ["cross", "nopaint"])
+        self.assertTrue(all(d[0] == 0 for d in rows.dropped))
+
+    def test_lights_and_signs_come_from_both_sources_without_duplicates(self):
+        d11, frames, rows, _ = self.run_demo()
+        lights = self.of(rows, 0, "traffic_light")
+        signs = self.of(rows, 0, "traffic_sign")
+        self.assertEqual(len(lights), 2)                 # detector's + one new, no double
+        self.assertEqual(sum(r[4].startswith("detector box") for r in lights), 1)
+        self.assertEqual(len(signs), 2)                  # detector's + the confirmed one
+        self.assertEqual(sum("confirmed by a second" in r[4] for r in signs), 1)
+        # the fake scene is the same on both frames, so each has the one sign
+        # that only one model saw
+        self.assertEqual(sorted(h[0] for h in rows.hints), [0, 1])
+        self.assertIn("x=170", rows.hints[0][1])
+
+    def test_a_frame_with_no_area_gets_the_segmenters_road_and_says_so(self):
+        d11, frames, rows, _ = self.run_demo()
+        areas = self.of(rows, 1, "drivable")
+        self.assertEqual(len(areas), 1)
+        self.assertEqual(areas[0][4], d11.FALLBACK_NOTE)
+        self.assertEqual(areas[0][2], {"area_type": "direct"})
+        self.assertNotEqual(self.of(rows, 0, "drivable")[0][4], d11.FALLBACK_NOTE)
+
+    def test_no_scene_is_the_earlier_behaviour(self):
+        d11, frames, rows, _ = self.run_demo(scene=False)
+        self.assertEqual(len(self.of(rows, 0, "lane")), 4)       # nothing checked
+        self.assertEqual((rows.dropped, rows.hints), ([], []))
+        self.assertEqual(len(self.of(rows, 0, "traffic_light")), 1)
+        self.assertEqual(len(self.of(rows, 0, "traffic_sign")), 1)
+        self.assertEqual(self.of(rows, 1, "drivable"), [])
+
+    def test_coverage_and_report_say_what_was_rejected_and_not_drawn(self):
+        import os
+        import tempfile
+        d11, frames, rows, _ = self.run_demo()
+        gaps = "; ".join(d11.coverage(frames, rows)[0][3])
+        self.assertIn("1 lane line(s) with weak paint evidence", gaps)
+        self.assertIn("2 line(s) from the lane model rejected (cross, nopaint)", gaps)
+        self.assertIn("crosswalk may need drawing by hand", gaps)
+        self.assertIn("1 possible sign(s) seen by one model only", gaps)
+        with tempfile.TemporaryDirectory() as d:
+            path = d11.write_report(os.path.join(d, "r.md"), rows, d11.summary(rows),
+                                    d11.coverage(frames, rows))
+            text = open(path, encoding="utf-8").read()
+        self.assertIn("## Seen but not drawn", text)
+        self.assertIn("## Lines the lane model drew that were rejected", text)
+
+    def test_only_a_region_the_bonnet_cut_mostly_removed_is_a_sliver(self):
+        import demo
+        lab = demo.PROBE["area/direct"]
+        areas = [ck.polygon(lab, 0, [(40, 240), (360, 240), (300, 100), (100, 100)]),
+                 ck.polygon(lab, 0, [(50, 270), (350, 270), (350, 299), (50, 299)]),   # under the cut
+                 ck.polygon(lab, 0, [(180, 150), (200, 150), (200, 165), (180, 165)])]  # small, untouched
+        d11, frames, rows, _ = self.run_demo(scene=False, bonnet=0.12, areas=areas)
+        kept = self.of(rows, 0, "drivable")
+        self.assertEqual(len(kept), 2)
+        ys = [max(p for p in r[3]["points"][1::2]) for r in kept]
+        self.assertEqual(sorted(round(y) for y in ys), [165, 240])
+
+    def test_lamp_colours(self):
+        import cv2
+        import demo_day11 as d11
+
+        def box(base, patch=None, share=0.1):
+            hsv = np.zeros((40, 20, 3), np.uint8)
+            hsv[:] = base
+            if patch is not None:
+                hsv[:int(40 * share)] = patch
+            return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR), [0, 0, 20, 40]
+        dark = (0, 0, 40)
+        self.assertEqual(d11.lamp_colour(*box(dark, (106, 220, 250))), "green")   # LED green
+        self.assertEqual(d11.lamp_colour(*box(dark, (60, 220, 250))), "green")
+        self.assertEqual(d11.lamp_colour(*box(dark, (175, 220, 250))), "red")
+        self.assertEqual(d11.lamp_colour(*box(dark, (22, 220, 250))), "yellow")   # a lamp
+        self.assertEqual(d11.lamp_colour(*box((20, 200, 190))), "unknown")       # a housing
+        self.assertEqual(d11.lamp_colour(*box(dark)), "unknown")
+
+
+class Day11Page(unittest.TestCase):
+    """demo_day11_ui: who may talk to the page's server, and what it will read.
+
+    Reviewed before the file was first published, 2026-11-20. The server
+    listens on 127.0.0.1, which keeps other machines out and does nothing
+    about another site's page open in the same browser. Two holes were found:
+    any page could send it a blind POST (run, upload, push), and the run
+    request's folder names went into a path unchecked.
+    """
+
+    def test_only_a_local_host_header_and_a_json_post_pass(self):
+        import demo_day11_ui as ui
+        for host in ("127.0.0.1:8711", "localhost:8711", "LOCALHOST", "[::1]:8711",
+                     "127.0.0.1"):
+            self.assertTrue(ui.from_this_page(host), host)
+            self.assertTrue(ui.from_this_page(host, "application/json; charset=utf-8"), host)
+        for host in ("evil.example:8711", "127.0.0.1.evil.example", "", None,
+                     "localhost.evil.example:80"):
+            self.assertFalse(ui.from_this_page(host), host)
+            self.assertFalse(ui.from_this_page(host, "application/json"), host)
+        # all a form or a no-cors fetch from another site can send
+        for ctype in ("text/plain", "application/x-www-form-urlencoded",
+                      "multipart/form-data", ""):
+            self.assertFalse(ui.from_this_page("127.0.0.1:8711", ctype), ctype)
+
+    def test_only_listed_image_sets_are_accepted(self):
+        import demo_day11_ui as ui
+        known = {"day11lot", "mylot"}
+        self.assertEqual(ui.known_sets(["mylot"], known), (["mylot"], []))
+        self.assertEqual(ui.known_sets(None, known), (["day11lot"], []))
+        for bad in ("../..", "..", "mylot/../..", "C:/Users", "/etc", "mylot/"):
+            self.assertEqual(ui.known_sets([bad], known)[1], [bad])
+
+    def call(self, method, path, headers, body=b"{}"):
+        """One request through the real handler, with no socket anywhere."""
+        import io
+        import demo_day11_ui as ui
+        h = ui.Handler.__new__(ui.Handler)
+        h.path, h.headers = path, headers
+        h.rfile, h.wfile = io.BytesIO(body), io.BytesIO()
+        h.request_version, h.requestline, h.command = "HTTP/1.1", "", method
+        h.client_address = ("127.0.0.1", 0)
+        getattr(h, "do_" + method)()
+        sent = h.wfile.getvalue()
+        return int(sent.split(b"\r\n", 1)[0].split()[1]), sent
+
+    def test_the_server_refuses_another_sites_requests_before_acting(self):
+        import threading
+        from unittest import mock
+        import demo_day11_ui as ui
+        started = []
+        good = {"Host": "127.0.0.1:8711", "Content-Type": "application/json",
+                "Content-Length": "2"}
+
+        def thread(*a, **k):
+            started.append(k.get("target"))
+            return mock.Mock()
+        with mock.patch.object(threading, "Thread", thread), \
+                mock.patch.object(ui, "save_upload",
+                                  lambda *a: started.append("upload") or {}), \
+                mock.patch.object(ui, "folders",
+                                  lambda: [{"name": "day11lot", "images": 5}]), \
+                mock.patch.dict(ui.CFG, {"token": "t"}), \
+                mock.patch.dict(ui.STATE, {"status": "idle"}):
+            plain = dict(good, **{"Content-Type": "text/plain"})
+            # another site's blind POST: the wrong content type
+            for path in ("/api/run", "/api/upload", "/api/push"):
+                self.assertEqual(self.call("POST", path, plain)[0], 403, path)
+            # a rebound domain: the right content type, the wrong Host
+            rebound = dict(good, Host="evil.example:8711")
+            for path in ("/api/run", "/api/upload", "/api/push"):
+                self.assertEqual(self.call("POST", path, rebound)[0], 403, path)
+            self.assertEqual(self.call("GET", "/api/state",
+                                       {"Host": "evil.example:8711"})[0], 403)
+            self.assertEqual(started, [])                # nothing ran or was written
+
+            body = b'{"folders": ["../.."]}'
+            code, sent = self.call("POST", "/api/run",
+                                   dict(good, **{"Content-Length": str(len(body))}), body)
+            self.assertEqual(code, 400)
+            self.assertIn(b"no such image set", sent)
+            self.assertEqual(started, [])
+
+            # and the page's own requests go through
+            body = b'{"folders": ["day11lot"]}'
+            code, _ = self.call("POST", "/api/run",
+                                dict(good, **{"Content-Length": str(len(body))}), body)
+            self.assertEqual((code, started), (200, [ui.do_run]))
+            self.assertEqual(self.call("POST", "/api/upload", good)[0], 200)
+            self.assertEqual(self.call("POST", "/api/push", good)[0], 200)
+            self.assertEqual(started, [ui.do_run, "upload", ui.do_push])
+            self.assertEqual(self.call("GET", "/api/state",
+                                       {"Host": "127.0.0.1:8711"})[0], 200)
 
 
 class HeadCropBox(unittest.TestCase):

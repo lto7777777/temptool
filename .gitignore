@@ -16,3 +16,6 @@ previews/
 ledger/
 # Coverage reports (--report): frame numbers, names and CVAT links. Local only.
 reports/
+# Rendered demo pictures: they are the frames themselves with shapes drawn on. Local only.
+demos/
+demos_day11/

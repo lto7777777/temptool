@@ -112,7 +112,7 @@ Some shapes are never deleted:
 If the ledger is lost, `--clear` finds nothing of the tool's manual shapes, and those have
 to be removed in CVAT by hand.
 
-Seven files, and the split matters:
+Ten files, and the split matters:
 
 | file | what it is |
 |---|---|
@@ -120,6 +120,9 @@ Seven files, and the split matters:
 | `guide.py` | the guided mode: asks the questions, then runs the CLI with the flags it built |
 | `cvatkit.py` | everything not specific to an annotation type: auth, frames, the data policy, shape builders, validation, push, verify |
 | `framecheck.py` | the `--report` verdicts: per-frame guideline checks, pure, no server |
+| `demo_day11.py` | Day 11 road elements (lanes, drivable area, lights, signs) in the course's own schema, on local images or a local CVAT task |
+| `demo_day11_ui.py` | a page on 127.0.0.1 over that demo, for running it without flags |
+| `roadscene.py` | the demo's checks on what the models drew: is a line a lane marking, what colour is its paint, which boxes a segmenter's light and sign pixels make. Pure, no model |
 | `localcheck.py` | round-trips one adapter through a **local** CVAT so you can see what CVAT draws |
 | `localcheck3d.py` | the same for a 3D point-cloud job, against a synthetic scene |
 | `test_geometry.py` | offline tests: geometry, both shape layouts, the judges, the data policy |
@@ -850,6 +853,99 @@ beyond traffic, a shoulder, and thin
 strips along lane markings that the model's own mask leaves out. `seg` on the same frames gets
 95.7% of those labelled pixels right (road IoU 0.986, sky 0.959). Its largest errors are where
 tree canopy meets sky or a building, which is the model's call, not the export's.
+
+**The outlines are smoothed (2026-11-20).** The model's output is blocky, with edges in steps
+of about 8 px, and tracing it pixel by pixel drew polygons that looked like staircases. Each
+region's mask is now blurred slightly and cut again at one half, then simplified at 0.003 of
+its outline. Measured through the adapter on 13 road photos:
+
+| | before | after |
+|---|---|---|
+| polygon points | 3155 | 421 |
+| stair treads (axis-aligned edges under 12 px) | 1214 | 55 |
+| overlap of the new areas with the old ones | | 0.959 mean, 0.882 worst |
+
+The blur is applied per region. Blurring the whole mask fused the ego lane with its
+neighbours, which are only a lane line apart, and `regress.py` caught it (3 areas became 1).
+One aerial photo lost a small blocky patch that fell under `--min-area` once rounded.
+`--area-blur 0 --area-epsilon 0.0007` restores the old outlines.
+
+## Day 11 road elements: a second opinion on what the models drew
+
+`demo_day11.py` runs the lane model, the drivable model and a COCO detector, then writes
+lanes, areas, lights and signs in the Day 11 schema. On the owner's own test photos it had
+three problems, and each was measured before it was fixed (2026-11-20, 19 photos, 12 of
+them distinct):
+
+| | before | after |
+|---|---|---|
+| traffic lights found | 0 | 23 |
+| traffic signs drawn | 0 | 13 |
+| lane lines drawn | 44 | 22 |
+| photos with no drivable area | 2 | 1 |
+
+**Lights were being thrown away.** The detector found them (0.62 and 0.47 at one
+intersection), but it names a COCO traffic light `traffic_light` and the demo asked for
+`traffic light`, so none reached the output. `annotate.py --task bbox` had the same hole
+on any job whose label is spelled with a space. Both spellings now match, in the label
+lookup and in `--classes`.
+
+**Half the lane lines were not lane lines.** Every one of the 40 lines drawn on the 12
+distinct photos was judged by eye: 16 were real markings, 19 were not, 5 were unclear. The
+19 were nine crosswalk edges, four kerbs, a turn arrow, the word SCHOOL, a van's shadow, a
+verge and two specks. A segmenter (the `seg` task's own model, already on disk) now reads
+each frame, and every line is checked against the picture:
+
+| rule | wrong lines caught | real lines lost |
+|---|---|---|
+| under 7° from horizontal: it lies across the road | 9 | 0 |
+| shorter than 0.012 of the diagonal | 2 | 0 |
+| road on one side only and not bright enough to be paint: a kerb | 3 | 0 |
+| no paint under it | 1 | 1 (a 12 px dash) |
+| weak paint evidence: kept, flagged, given position `other` | 4 | 0 |
+
+So 15 of the 19 wrong lines are dropped and the other 4 are flagged, for one tiny real dash.
+Only lines that pass outright compete for `L1` and `R1`; a crosswalk edge used to take `L1`
+from the real marking beside it. Colour is read as the paint's yellow shift against the
+road beside it, not as an absolute colour, which is what failed on faded and night paint
+in the Day 11 lab.
+
+**Signs and more lights come from the segmenter's own pixels.** COCO knows only "stop
+sign". All 46 light and sign boxes were judged by eye:
+
+- Lights from the segmenter: 8 real, 1 wrong, 3 unclear. They are drawn and marked "check it".
+- Signs from the segmenter: 7 real, 13 wrong (shop signs, haze on a windscreen, a helmet),
+  3 unclear. That is too many wrong boxes, so a sign is drawn only when a second segmenter
+  agrees.
+  Its agreement was either under 0.02 or over 0.66, nothing in between. That keeps 4 of
+  the 7 real signs and 2 of the 13 wrong ones. The rest are listed in the report as
+  "possible sign, not drawn".
+
+A frame where the lane model finds no area at all gets the segmenter's road instead, and
+its note says so: that road is the whole carriageway, oncoming lanes included.
+
+**The page (`demo_day11_ui.py`) answers only itself.** It listens on 127.0.0.1, which keeps
+other machines out. A page from another site, open in the same browser, could still send it
+requests, so it now refuses any request whose Host header is not this machine and any POST
+that is not JSON. That stops such a page from starting a run, dropping files into
+`fixtures/` or triggering a push. The run request also accepts only the image sets the page
+itself lists. Before, a folder name like `../..` would have had the models read pictures
+from anywhere on the disk.
+
+`--no-scene` switches all of this off. What it still cannot do:
+
+- Markings the lane model never draws stay missing. On one photo that was a double yellow
+  centre line, the clearest marking in the picture.
+- `style` is `solid` unless the lane model returned the dashes separately, which it rarely
+  does, so dashed lines are usually mislabelled.
+- Two of the confirmed signs are a McDonald's sign and a shop sign. Both segmenters take
+  them for traffic signs.
+- Signs that touch come back as one box.
+- The bonnet cut is a fixed share of the frame (12% by default). On a photo with no bonnet
+  it removes real road, so set it to 0 there.
+- The thresholds come from 12 photos. Two margins are thin (7° against 8.0° for the
+  shallowest real line, and paint share 0.38 against 0.42), which is why weak lines are
+  flagged and not deleted.
 
 ## Track guard: bbox job vs seg job
 
