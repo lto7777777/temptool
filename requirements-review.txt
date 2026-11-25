@@ -1,0 +1,13 @@
+# Add-on: lidar3d --lidar-review, a vision model checking each 3D track on the
+# job's camera pictures. The tool installs and runs without this file; install
+# it only to use the flag:
+#
+#     pip install -r requirements-review.txt
+#
+# Each user brings their own API key: the run asks for it at a prompt that
+# does not echo it, unless ANTHROPIC_API_KEY is already set on their machine.
+# No key is stored by the tool or shipped with it.
+#
+# Verified on Python 3.13.2, Windows 11, 2026-11-25.
+anthropic>=2.0              # import anthropic      measured 2.14.0
+pydantic>=2.0               # import pydantic       measured 2.13.4, comes with anthropic

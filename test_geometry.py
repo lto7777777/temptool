@@ -404,6 +404,12 @@ class Dependencies(unittest.TestCase):
         with open(os.path.join(cls.here, "requirements.txt"),
                   encoding="utf-8") as fh:
             cls.req = fh.read()
+        # The camera review is an add-on with its own file; its imports are
+        # recorded there, not in the core list (2026-11-25).
+        with open(os.path.join(cls.here, "requirements-review.txt"),
+                  encoding="utf-8") as fh:
+            cls.addon = fh.read()
+        cls.req = cls.req + chr(10) + cls.addon
         local = {"annotate", "cvatkit", "localcheck", "localcheck3d",
                  "pcd3d", "test_geometry", "demo", "guide", "framecheck",
                  "roadscene", "demo_day11", "demo_day11_ui", "regress", "demo_push",
@@ -8694,6 +8700,28 @@ class CameraReview(unittest.TestCase):
         p = an.build_parser(an.load_registry())
         self.assertFalse(p.parse_args(["--task", "lidar3d"]).lidar_review)
         self.assertTrue(p.parse_args(["--task", "lidar3d", "--lidar-review"]).lidar_review)
+
+    def test_without_the_add_on_the_flag_says_how_to_install_it(self):
+        import os
+        import sys
+        from unittest import mock
+        import camreview
+        with mock.patch.dict(sys.modules, {"anthropic": None}), \
+                self.assertRaises(SystemExit) as e:
+            camreview.Reviewer()
+        self.assertIn("pip install -r requirements-review.txt", str(e.exception))
+        self.assertNotIn("anthropic", open(os.path.join(os.path.dirname(an.__file__),
+                                                        "requirements.txt")).read().lower())
+
+    def test_no_key_ships_with_the_tool(self):
+        import os
+        import glob
+        import re
+        here = os.path.dirname(os.path.abspath(an.__file__))
+        for path in glob.glob(os.path.join(here, "*.py")) + glob.glob(os.path.join(here, "*.md")) \
+                + glob.glob(os.path.join(here, "*.txt")) + glob.glob(os.path.join(here, "*.json")):
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                self.assertIsNone(re.search(r"sk-ant-[A-Za-z0-9_-]{8,}", fh.read()), path)
 
 
 class LidarMain(unittest.TestCase):

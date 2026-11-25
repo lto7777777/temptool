@@ -38,6 +38,13 @@ import numpy as np
 
 import lidar3d
 
+# The camera review is an ADD-ON: the tool installs and runs without it, and
+# whoever turns it on brings their own key (asked for at a prompt that does not
+# echo it, unless they keep one in their own ANTHROPIC_API_KEY). No key ships
+# with the tool.
+ADDON_MISSING = ("--lidar-review is an optional add-on and it is not installed here. Install it "
+                 "with:  pip install -r requirements-review.txt  (then run again; it asks for "
+                 "your own API key). Without the flag, lidar3d runs as usual.")
 MODEL = "claude-opus-5-5"
 PRICE_IN, PRICE_OUT = 4.0, 20.0          # $ per million tokens (pricing table cached 2026-11-03)
 LABELS = ("Car", "Truck", "Trailer", "Bus", "Construction_vehicle", "Pedestrian", "Two_wheels",
@@ -143,8 +150,11 @@ class Reviewer(object):
     """One API client for a run; counts tokens as it goes."""
 
     def __init__(self):
-        import anthropic
-        from pydantic import BaseModel
+        try:
+            import anthropic
+            from pydantic import BaseModel
+        except ImportError:
+            raise SystemExit(ADDON_MISSING)
 
         class Verdict(BaseModel):
             verdict: Literal["real", "not_real", "unclear"]

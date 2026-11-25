@@ -1160,7 +1160,13 @@ cent a track, sends one crop per track to Anthropic's API, reads the key from
 end. The pictures come from the job and stay in memory; offline (`--images`) there are none, so
 nothing is asked.
 
+It is an **add-on**: the tool installs and runs without it, and its packages are listed apart
+from the core ones. Whoever turns it on brings their own API key. No key comes with the tool;
+each run asks for one at a hidden prompt, unless the user keeps their own in
+`ANTHROPIC_API_KEY`. Without the add-on installed, the flag says how to install it and stops.
+
 ```
+pip install -r requirements-review.txt
 python annotate.py --task lidar3d --job 2801 --user ME --lidar-review --dry-run --stats
 ```
 
