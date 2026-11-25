@@ -7994,6 +7994,35 @@ class TrackerMotion(unittest.TestCase):
         self.assertLessEqual(abs(dx - 3.0), 0.25)
         self.assertLessEqual(abs(dy + 2.0), 0.25)
 
+    def test_a_weak_first_step_is_retried_from_the_next_step(self):
+        # Job 2852's case with a stand-in for the alignment: from standing
+        # still the first step slides (12% matched); started from the second
+        # step's motion it fits (53%). A retry that is no better is not kept.
+        from unittest import mock
+        import track3d as T
+        good = T.rigid(-0.1, 0.4, 2.6)
+
+        def align(src, dst, init=(0.0, 0.0, 0.0), iters=40):
+            if init[2] > 1.0:                         # started from a moving step
+                return good, 0.53, 0.16
+            return (T.rigid(0.0, 0.0, 0.85), 0.12, 0.19) if dst == "s0" else (good, 0.50, 0.16)
+        with mock.patch.object(T, "structure", lambda c: c), \
+                mock.patch.object(T, "coarse_shift", lambda a, b: (0.0, 0.0)), \
+                mock.patch.object(T, "align", align):
+            poses, fits = T.sequence_poses(["s0", "s1", "s2"])
+        self.assertEqual([round(f[0], 2) for f in fits], [1.0, 0.53, 0.5])
+        np.testing.assert_allclose(poses[1], good)
+
+        def no_better(src, dst, init=(0.0, 0.0, 0.0), iters=40):
+            if dst == "s0":
+                return (T.rigid(0.0, 0.0, 0.85), 0.52 if init[2] > 1.0 else 0.51, 0.19)
+            return good, 0.50, 0.16
+        with mock.patch.object(T, "structure", lambda c: c), \
+                mock.patch.object(T, "coarse_shift", lambda a, b: (0.0, 0.0)), \
+                mock.patch.object(T, "align", no_better):
+            _, fits = T.sequence_poses(["s0", "s1", "s2"])
+        self.assertEqual(round(fits[1][0], 2), 0.51)          # +0.01 is within the +0.02 rule
+
     def test_poses_compose_into_the_first_sweep_frame(self):
         # Within 0.3 m and 0.01 rad. Measured here: 0.13 m then 0.20 m, as the
         # alignment of thinned-out structure drifts about 0.1 m a step; job

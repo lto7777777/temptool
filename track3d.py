@@ -129,14 +129,32 @@ def coarse_shift(src, dst, cell=0.25, half=40.0):
     return ((ix if ix < n // 2 else ix - n) * cell, (iy if iy < n // 2 else iy - n) * cell)
 
 
+def motion(T):
+    """(yaw, tx, ty) of a 3x3 rigid matrix. Pure."""
+    return (math.atan2(T[1, 0], T[0, 0]), T[0, 2], T[1, 2])
+
+
 def sequence_poses(clouds):
     """For each sweep, the matrix taking its coordinates into the first sweep's,
-    and how well each step fitted: (poses, [(inlier share, residual)])."""
-    poses, fits = [np.eye(3)], [(1.0, 0.0)]
-    prev = structure(clouds[0])
+    and how well each step fitted: (poses, [(inlier share, residual)]).
+
+    Each step is aligned forward, starting from the step before it (and from
+    a phase-correlation guess), then once more backward, starting from the
+    step after it; a backward try is kept when it matches clearly more
+    points. The backward pass is for the start of a sequence, where the
+    forward pass has no motion to start from: on a road lined with walls and
+    curbs that run along the way the car goes, an alignment started from
+    standing still slides along them. MEASURED on job 2852, 2026-11-25: the
+    first step of sequence G08-M4-B came out at 0.85 m with 12% of points
+    matched where the car, speeding up from 5 to 10 m/s, had covered about
+    2.6 m; started from the next step's motion it matches 53%, at 2.59 m, and
+    the overlay shows the curbs of both sweeps on top of each other.
+    """
+    structs = [structure(c) for c in clouds]
+    steps, fits = [], []
     last = (0.0, 0.0, 0.0)
-    for cloud in clouds[1:]:
-        cur = structure(cloud)
+    for k in range(1, len(structs)):
+        cur, prev = structs[k], structs[k - 1]
         best = None
         for guess in (last, (0.0,) + coarse_shift(cur, prev)):
             T, share, resid = align(cur, prev, init=guess)
@@ -144,11 +162,17 @@ def sequence_poses(clouds):
                                                           and resid < best[2]):
                 best = (T, share, resid)
         T, share, resid = best
-        last = (math.atan2(T[1, 0], T[0, 0]), T[0, 2], T[1, 2])
-        poses.append(poses[-1] @ T)
+        last = motion(T)
+        steps.append(T)
         fits.append((share, resid))
-        prev = cur
-    return poses, fits
+    for k in range(len(steps) - 2, -1, -1):
+        T, share, resid = align(structs[k + 1], structs[k], init=motion(steps[k + 1]))
+        if share > fits[k][0] + 0.02:
+            steps[k], fits[k] = T, (share, resid)
+    poses = [np.eye(3)]
+    for T in steps:
+        poses.append(poses[-1] @ T)
+    return poses, [(1.0, 0.0)] + fits
 
 
 # --------------------------------------------------------------------------
