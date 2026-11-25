@@ -18,8 +18,9 @@ So this runs the same three real adapters and adds the part the course grades:
 
   merge    mask_to_polylines returns one polyline per connected blob, so a dashed
            line arrives as one polyline per dash. Rule 3 says a dashed line is ONE
-           polyline. Fragments sitting on the same line are joined, and how many
-           were joined is what decides style: two or more dashes means `dashed`.
+           polyline. Fragments sitting on the same line are joined. Style is
+           then read from the paint under the joined line (lane_style below);
+           how many fragments there were decides it only when no paint was read.
   reorder  the same function scans rows downward, so its points run far -> near.
            Rule 2 says near -> far. Vertical markings are reversed.
   infer    `position` from the geometry against the ego lane, `color` from the
@@ -274,6 +275,29 @@ def paint_colour(img_bgr, pts):
     if sat < 70 and val >= 140:
         return "white", len(samples)
     return "other", len(samples)
+
+
+ONE_DASH_NOTE = ("ONE short stretch of paint: a solid line, or one dash of a dashed "
+                 "one, so check the style")
+
+
+def lane_style(ev, nfrag):
+    """(style, how it was read) for one lane line.
+
+    From the paint under the line when the scene check measured it:
+    roadscene.paint_style has the rule and what it was measured on. Without
+    that evidence the earlier rule stands, two or more joined fragments mean
+    dashed. That rule is right only when the lane model happens to return the
+    dashes separately: on 28 road photos it called all 15 dashed lines solid,
+    and the one line it called dashed was solid.
+    """
+    style, sure = rs.paint_style(ev)
+    if style is None:
+        return ("dashed" if nfrag >= 2 else "solid",
+                "style from the %d fragment(s) alone, no paint was read" % nfrag)
+    if style == "solid" and not sure:
+        return style, ONE_DASH_NOTE
+    return style, "%s: paint over %.0f%% of the stretch it covers" % (style, 100 * ev["filled"])
 
 
 def lamp_colour(img_bgr, box):
@@ -636,13 +660,15 @@ def run_adapters(frames, lane_x_tol_frac=0.02, slope_tol=0.35, progress=None,
                 col, nsample = rs.paint_colour(ev), len(pts)
             else:
                 col, nsample = paint_colour(img, pts)
+            style, how = lane_style(ev, nfrag)
             attrs = {"position": pos.get(k, "other"),
-                     "style": "dashed" if nfrag >= 2 else "solid",
+                     "style": style,
                      "color": col}
             note = ("%d fragment(s) joined, %d pixel sample(s), ego x %.0f%s"
                     % (nfrag, nsample, ex, drift))
             if ev is not None:
                 note += "; paint under %.0f%% of the line" % (100 * ev["painted"])
+            note += "; " + how
             if verdict == "weak":
                 note += "; WEAK paint evidence: check it or delete it"
             rows.append((i, "lane", attrs,
@@ -768,6 +794,11 @@ def coverage(frames, rows):
                    if lab == "lane" and "WEAK paint" in note)
         if weak:
             gaps.append("%d lane line(s) with weak paint evidence: check" % weak)
+        one = sum(1 for _, lab, _a, _s, note in mine
+                  if lab == "lane" and ONE_DASH_NOTE in note)
+        if one:
+            gaps.append("%d lane line(s) that may be one dash of a dashed line: "
+                        "check the style (QC1-06)" % one)
         gone = [d for d in getattr(rows, "dropped", []) if d[0] == f["index"]]
         if gone:
             kinds_gone = sorted({d[1] for d in gone})
@@ -891,6 +922,7 @@ def verify(host, token, job_id, rows):
 
 
 def main():
+    ck.safe_console()
     p = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -931,9 +963,10 @@ def main():
             "refusing to push to %s. This creates a task and uploads images, "
             "and only the local CVAT is cleared for that." % a.host)
 
-    frames, paths = load_frames(a.folder or ["dashclean"])
-    if not frames:
-        raise SystemExit("no images in %s" % ", ".join(a.folder or ["dashclean"]))
+    try:
+        frames, paths = load_frames(a.folder or ["dashclean"])
+    except ck.BadInput as e:
+        raise SystemExit(str(e))
 
     token = ck.token_for(a.host, a.user) if a.push else None
 

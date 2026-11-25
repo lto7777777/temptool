@@ -42,7 +42,7 @@ def interactive_token(host, username=None):
     history. The token lives for this process and is never written down.
     """
     user = username or input("CVAT username: ").strip()
-    pw = getpass.getpass("CVAT password (not echoed): ")
+    pw = getpass.getpass("CVAT %s password (not echoed): " % user)
     body = json.dumps({"username": user, "password": pw}).encode("utf-8")
     req = urllib.request.Request(
         host.rstrip("/") + "/api/auth/login", data=body, method="POST",
@@ -232,6 +232,78 @@ def fetch_frames(host, token, job_id, quality="compressed", cache_dir=None):
     return out
 
 
+def fetch_clouds(host, token, job_id, cache_dir=None):
+    """List a 3D job's frames; each one's .pcd bytes load on demand, by default
+    into memory only. The same frame dicts as fetch_frames, with "points" (the
+    point count CVAT lists for the frame) in place of a width and height.
+
+    A point-cloud job hands its files out in chunks: zip files of .pcd files in
+    frame order, chunk_size frames each, numbered from the job's first frame
+    (/api/jobs/<id>/data?type=chunk&quality=original&index=K). Measured on job
+    2801, CVAT 2.76.0, 2026-11-23: one chunk of 40 files named 000000.pcd to
+    000039.pcd, 26 MB. Checked only on a job that starts at its task's first
+    frame. A chunk is fetched once, the first time one of its frames loads,
+    and kept in memory for the rest; a chunk whose file count is not the
+    number of frames it should hold is refused, because then nothing says
+    which file is which frame.
+    """
+    import zipfile
+    if cache_dir:
+        os.makedirs(cache_dir, exist_ok=True)
+    meta = get(host, "/api/jobs/%d/data/meta" % job_id, token)
+    listed = meta.get("frames") or []
+    numbers = job_frame_numbers(meta)
+    deleted = {int(x) for x in meta.get("deleted_frames") or []}
+    size = max(int(meta.get("chunk_size") or len(listed) or 1), 1)
+    chunks = {}
+
+    def member(pos):
+        k = pos // size
+        if k not in chunks:
+            blob = get(host, "/api/jobs/%d/data?type=chunk&quality=original&index=%d"
+                       % (job_id, k), token, binary=True)
+            zf = zipfile.ZipFile(_io.BytesIO(blob))
+            names = sorted(m.filename for m in zf.infolist() if not m.is_dir())
+            want = min(size, len(listed) - k * size)
+            if len(names) != want:
+                raise ValueError("chunk %d of job %d holds %d file(s) where %d frame(s) "
+                                 "belong; the frames cannot be matched to the files"
+                                 % (k, job_id, len(names), want))
+            chunks[k] = (zf, names)
+        zf, names = chunks[k]
+        return zf.read(names[pos % size])
+
+    out = []
+    for pos, (f, number) in enumerate(zip(listed, numbers)):
+        if number in deleted:
+            continue
+
+        def loader(p=pos, num=number):
+            dest = os.path.join(cache_dir, "%06d.pcd" % num) if cache_dir else None
+            if dest and os.path.exists(dest):
+                with open(dest, "rb") as fh:
+                    return fh.read()
+            blob = member(p)
+            if dest:
+                with open(dest, "wb") as fh:
+                    fh.write(blob)
+            return blob
+
+        def pictures(num=number):
+            """{camera: JPEG bytes} for this frame's attached pictures, in memory
+            only (never cached: they are the platform's data). Measured on job
+            2801: one zip of six, CAM_FRONT.jpg ... CAM_BACK_RIGHT.jpg, 2.3 MB."""
+            blob = get(host, "/api/jobs/%d/data?type=context_image&quality=original&number=%d"
+                       % (job_id, num), token, binary=True)
+            zf = zipfile.ZipFile(_io.BytesIO(blob))
+            return {os.path.splitext(os.path.basename(m.filename))[0]: zf.read(m)
+                    for m in zf.infolist() if not m.is_dir()}
+        out.append({"index": len(out), "number": number, "name": f.get("name", ""),
+                    "points": f.get("width"), "load": loader,
+                    "pictures": pictures if f.get("has_related_context") else None})
+    return out
+
+
 def frame_number(frame):
     """The frame's number as CVAT shows it; a local image's is its index."""
     return frame.get("number", frame["index"])
@@ -267,17 +339,134 @@ def to_job_frames(items, frames):
     return [one(it) for it in items]
 
 
+IMAGE_EXTS = (".jpg", ".jpeg", ".png")
+
+
+class BadInput(ValueError):
+    """The folder or files a run was pointed at cannot be used.
+
+    A ValueError, not SystemExit, so a caller with its own way of reporting
+    (the Day 11 page, the guided mode) can catch it; the command line turns
+    it into a one-line exit.
+    """
+
+
+def open_rgb(path):
+    """A local image as upright 8-bit RGB, the way a viewer and CVAT show it.
+
+    Plain convert("RGB") gets two things wrong for this tool. A phone stores
+    a portrait photo sideways with an EXIF note saying which way is up;
+    viewers honour the note, so a model fed the stored pixels sees people
+    lying down. And a 16-bit image converts by clipping, which turns it
+    white: measured 2026-11-21, a 16-bit copy of a street photo gave 0 boxes
+    where the 8-bit one gave 11. Such an image is rescaled so that its own
+    brightest value becomes white, which also suits the 10 and 12-bit data
+    that 16-bit files often carry.
+    """
+    from PIL import ImageOps
+    with Image.open(path) as im:
+        im = ImageOps.exif_transpose(im)
+        if im.mode in ("I;16", "I;16L", "I;16B", "I", "F"):
+            arr = np.asarray(im, dtype=np.float32)
+            top = float(arr.max()) if arr.size else 0.0
+            if top > 255.0:
+                arr = arr * (255.0 / top)
+            im = Image.fromarray(np.clip(np.rint(arr), 0.0, 255.0).astype(np.uint8))
+        return im.convert("RGB")
+
+
+PROBE_THREADS = 4
+
+
+def _probe(path):
+    """The size open_rgb gives for a file, or the exception it raised."""
+    try:
+        return open_rgb(path).size
+    except Exception as e:          # PIL raises several unrelated types for a bad file
+        return e
+
+
 def local_frames(image_dir):
-    exts = (".jpg", ".jpeg", ".png")
-    names = sorted(n for n in os.listdir(image_dir) if n.lower().endswith(exts))
-    out = []
-    for i, n in enumerate(names):
-        p = os.path.join(image_dir, n)
-        with Image.open(p) as im:
-            w, h = im.size
-        out.append({"index": i, "name": n, "width": w, "height": h,
-                    "load": (lambda q=p: Image.open(q).convert("RGB"))})
+    """Frames from a folder of images, in name order.
+
+    A folder that is missing or holds no images raises BadInput with one line
+    that says so; before 2026-11-21 the first was a traceback and the second
+    a run that reported "0 shapes over 0 frames" and exited 0. A file that
+    cannot be read as an image is skipped and named, because one bad download
+    should not cost the other forty frames, and the frames that remain are
+    numbered without a gap.
+
+    Finding that out means decoding every file once here, through open_rgb,
+    so a frame's width and height are the size of the very pixels its loader
+    returns, and a file cut short is caught before any model has run. Four
+    files at a time: on the 73 fixture images that took 0.4 to 0.6 s, against
+    1.3 to 1.6 s one by one (measured 2026-11-21).
+    """
+    if not os.path.isdir(image_dir):
+        raise BadInput("no such folder: %s" % image_dir)
+    names = sorted(n for n in os.listdir(image_dir) if n.lower().endswith(IMAGE_EXTS))
+    if not names:
+        raise BadInput("no images (%s) in %s" % (" ".join(IMAGE_EXTS), image_dir))
+    paths = [os.path.join(image_dir, n) for n in names]
+    if len(paths) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(PROBE_THREADS, len(paths))) as pool:
+            sizes = list(pool.map(_probe, paths))        # map keeps the name order
+    else:
+        sizes = [_probe(paths[0])]
+    out, bad = [], []
+    for n, p, size in zip(names, paths, sizes):
+        if isinstance(size, Exception):
+            bad.append("%s (%s)" % (n, type(size).__name__))
+            continue
+        out.append({"index": len(out), "name": n, "width": size[0], "height": size[1],
+                    "load": (lambda q=p: open_rgb(q))})
+    if bad:
+        print("skipped %d file(s) that could not be read as images: %s"
+              % (len(bad), ", ".join(bad)), file=sys.stderr)
+    if not out:
+        raise BadInput("none of the %d image file(s) in %s could be read"
+                       % (len(names), image_dir))
     return out
+
+
+def local_clouds(folder):
+    """Frames from a folder of .pcd point clouds, in name order, for a 3D task
+    run offline. Each frame's loader returns the file's bytes. A folder that is
+    missing or holds no .pcd file raises BadInput.
+
+    The names matter: lidar3d cuts the frames into sequences by them, so a
+    copy of a course job should keep its files' own names
+    (G07-M1-A-000001.pcd ...), not frame numbers.
+    """
+    if not os.path.isdir(folder):
+        raise BadInput("no such folder: %s" % folder)
+    names = sorted(n for n in os.listdir(folder) if n.lower().endswith(".pcd"))
+    if not names:
+        raise BadInput("no point clouds (.pcd) in %s" % folder)
+
+    def loader(path):
+        with open(path, "rb") as fh:
+            return fh.read()
+    return [{"index": i, "name": n, "points": None,
+             "load": (lambda q=os.path.join(folder, n): loader(q))}
+            for i, n in enumerate(names)]
+
+
+def safe_console(streams=None):
+    """Make printing a name the console cannot encode harmless.
+
+    When output is piped or redirected on Windows, stdout is cp1252 and a
+    print of a Vietnamese file name raises UnicodeEncodeError, which ends the
+    run on its own progress line. stderr already escapes such characters;
+    this gives stdout the same behaviour. A stream that cannot be
+    reconfigured is left alone.
+    """
+    for s in (streams if streams is not None else (sys.stdout, sys.stderr)):
+        try:
+            s.reconfigure(errors="backslashreplace")
+        except (AttributeError, ValueError, OSError):
+            pass
 
 
 # --------------------------------------------------------------------------
@@ -717,26 +906,38 @@ def job_dimension(host, token, job_id):
         return None
 
 
-def dimension_verdict(dim, task_name, shape):
+def dimension_verdict(dim, task_name, shape, task_dim="2d"):
     """Why this task must not be written to a job of this dimension, or None.
 
-    Pure, so the rule can be tested without a server. dim is '2d', '3d', or
-    None when it could not be read.
+    Pure, so the rule can be tested without a server. dim is the job's: '2d',
+    '3d', or None when it could not be read. task_dim is what the task writes
+    (the registry's "dimension", '2d' when it says nothing).
 
-    EVERY adapter writes 2D image geometry, the cuboid one included: it emits
-    CVAT's eight-projected-corner layout, not the 3D position/rotation/scale
-    one. A 3D point-cloud job therefore has nothing it can correctly receive
-    yet, and the hazard is that the server does not object. It reads image
+    Every 2D adapter writes image geometry, the cuboid3d one included: it
+    emits CVAT's eight-projected-corner layout, not the 3D position/rotation/
+    scale one. The hazard is that the server does not object. It reads image
     pixel coordinates as metres and places the shape far outside the scene,
     and the write succeeds, so nobody finds out until someone opens the job.
+    The one 3D task (lidar3d) is the mirror image: its metres would be read
+    as pixels on a 2D job, and it reads its input as point clouds, so it runs
+    only where the job is known to be 3D. An unknown dimension stops it here
+    rather than at a warning, since nothing it could read would be a cloud.
     """
+    if task_dim == "3d":
+        if dim == "3d":
+            return None
+        if dim is None:
+            return ("task %r writes 3D point-cloud cuboids and could not confirm "
+                    "that this job is a 3D one." % task_name)
+        return ("task %r writes 3D point-cloud cuboids (x,y,z, rx,ry,rz, sx,sy,sz) "
+                "and reads point clouds, but this is a %s job." % (task_name, dim))
     if dim != "3d":
         return None
     if shape == "cuboid":
         return ("task %r emits the 2D image-cuboid layout (x0,y0..x7,y7), but "
                 "a 3D point-cloud job needs (x,y,z, rx,ry,rz, sx,sy,sz, 0*7). "
-                "cvatkit.cuboid_3d builds that layout and no adapter uses it "
-                "yet." % task_name)
+                "--task lidar3d writes that layout from the job's LiDAR."
+                % task_name)
     return ("task %r emits %s, which is 2D image geometry, but this is a 3D "
             "point-cloud job." % (task_name, shape))
 
@@ -835,13 +1036,18 @@ def cuboid_3d(label_id, frame, position, rotation, scale):
                angle rather than around it, so no sign flip is wanted. For
                contrast the +45 box fills cleanly in all three projections.
     """
+    return _shape(label_id, frame, "cuboid", cuboid_3d_points(position, rotation, scale))
+
+
+def cuboid_3d_points(position, rotation, scale):
+    """The 16 floats of a 3D point-cloud cuboid, for a shape or a tracked
+    shape: position, rotation, scale, seven zeros. See cuboid_3d. Pure."""
     for name, v in (("position", position), ("rotation", rotation),
                     ("scale", scale)):
         if len(v) != 3:
             raise ValueError("%s needs 3 numbers, got %d" % (name, len(v)))
-    flat = ([float(v) for v in position] + [float(v) for v in rotation]
+    return ([float(v) for v in position] + [float(v) for v in rotation]
             + [float(v) for v in scale] + [0.0] * 7)
-    return _shape(label_id, frame, "cuboid", flat)
 
 
 # --------------------------------------------------------------------------

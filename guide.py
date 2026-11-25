@@ -43,6 +43,7 @@ NEEDS = {
     # its point table knows by name, so a job without them cannot take it and
     # the guide should say so instead of offering it.
     "faceskel": (sorted(an.FACE50), ("skeleton",)),
+    "lidar3d": (list(an.LIDAR_LABELS), ("any", "cuboid")),
 }
 
 
@@ -58,6 +59,10 @@ def body_skeletons(labels):
 
 def fit(task, spec, labels, track):
     """(True, what it will use) or (False, why not) for one task and one job."""
+    if spec.get("dimension") == "3d":
+        # The guided run previews with --show and --limit on images; a point
+        # cloud has no picture to show, so this flow would stop half way.
+        return False, "a 3D point-cloud task: run it from the command line (README)"
     want = spec.get("track")
     if want and track and want != track:
         return False, "this job's frames are %s-track and %s is a %s task" % (track, task, want)
@@ -122,10 +127,10 @@ def ask_int(ask, out, question, default=None, low=1):
 def ask_folder(ask, out):
     while True:
         raw = ask("Folder with the images: ").strip().strip('"')
-        if not os.path.isdir(raw):
-            out("  not a folder: %s" % raw)
-        elif not ck.local_frames(raw):
-            out("  no .jpg, .jpeg or .png images in %s" % raw)
+        try:
+            ck.local_frames(raw)
+        except ck.BadInput as e:
+            out("  %s" % e)
         else:
             return raw
 
@@ -157,14 +162,23 @@ def task_flags(task, labels, offline, ask, out):
                                                [l["name"] for l in body_skeletons(labels)],
                                                prefer="person")]
     if task == "bbox":
-        model = choose(ask, out, "\nWhich detector?", [
-            ("yolo11s.pt", "yolo11s, on this computer (recommended)"),
-            ("registry", "the registry default, a BDD-trained model; its weights are a "
-                         "pickle from an individual's account, so loading them runs "
-                         "code from that account")], default=0)
-        if model == "registry" and confirm(ask, "Trust and load those weights?"):
-            return ["--trust-weights"]
-        return ["--model", "yolo11s.pt"]
+        # The registry's default, named in the command so that the line the
+        # guide prints can be run again as it stands. Its judge comes from the
+        # registry too (an.default_judges). Until 2026-11-22 this named
+        # yolo11s while yolo11s was the registry's only judge, so the choice
+        # marked "recommended" wrote boxes that no judge had checked.
+        spec = an.load_registry()["bbox"]
+        default, opt_in = spec["default_model"], spec.get("opt_in_model")
+        choices = [(default, "%s, on this computer (recommended)"
+                    % default.rsplit(".", 1)[0])]
+        if opt_in:
+            choices.append(("opt-in", "%s, a BDD-trained model; its weights are a pickle "
+                                      "from an individual's account, so loading them runs "
+                                      "code from that account" % opt_in))
+        model = choose(ask, out, "\nWhich detector?", choices, default=0)
+        if model == "opt-in" and confirm(ask, "Trust and load those weights?"):
+            return ["--model", opt_in, "--trust-weights"]
+        return ["--model", default]
     return []
 
 

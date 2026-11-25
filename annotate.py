@@ -17,10 +17,14 @@ shows no "(AUTO)" mark; a local ledger (ledger/, never committed) remembers
 which shapes the tool made, so --clear still removes only its own.
 """
 import argparse
+import contextlib
 import json
 import math
 import os
+import re
 import sys
+import tempfile
+import threading
 import time
 
 import cv2
@@ -34,6 +38,10 @@ if HERE not in sys.path:
 
 import cvatkit as ck  # noqa: E402  (needs the path set above)
 import framecheck  # noqa: E402
+import lidar3d  # noqa: E402  (numpy only until a model loads)
+import pointpillars  # noqa: E402  (the same)
+import camreview  # noqa: E402  (the API client loads only with --lidar-review)
+import track3d  # noqa: E402
 
 # Cityscapes 19 eval classes, canonical order. CVAT spells two with underscores.
 CITYSCAPES19 = [
@@ -89,6 +97,43 @@ def beside_script(path):
     return here if os.path.exists(here) else path
 
 
+def needs_trust(model_id):
+    """True when loading these weights takes --trust-weights: a repo id whose
+    publisher is not on the trusted list. A local file or a bare .pt name is
+    not a repo id."""
+    model_id = beside_script(model_id)
+    # A name ending in a weights file's extension is a file, not a repo id,
+    # whether or not it is here yet: models/x.onnx in a fresh clone with no
+    # models/ folder was read as the repo "models" (2026-11-25, temptool).
+    if (model_id.endswith((".pt", ".pth", ".onnx", ".tflite")) or os.path.exists(model_id)
+            or "/" not in model_id):
+        return False
+    return model_id.split("/", 1)[0].lower() not in TRUSTED_PUBLISHERS
+
+
+def idle_trust_note(a, spec):
+    """What to tell someone who passed --trust-weights when nothing needs it,
+    or None. Pure.
+
+    Until 2026-11-21 `--task bbox --trust-weights` meant the BDD100K-trained
+    weights, because they were the registry default. The default is now a
+    trusted detector, so the same command would quietly run a different model
+    with the flag doing nothing. This says so, and names the command that
+    still loads those weights.
+    """
+    if not getattr(a, "trust_weights", False):
+        return None
+    used = [a.model] + list(a.ensemble or []) + [getattr(a, "corroborate_model", None),
+                                                 getattr(a, "head_model", None)]
+    if any(m and needs_trust(m) for m in used):
+        return None
+    note = "note: --trust-weights has nothing to act on: %s needs no trust." % a.model
+    if spec.get("opt_in_model"):
+        note += (" The weights that do are --model %s --trust-weights (%s)."
+                 % (spec["opt_in_model"], spec.get("opt_in_why") or "not a trusted publisher"))
+    return note
+
+
 def resolve_weights(model_id, trust=False):
     """Turn a HuggingFace repo id into the local .pt file ultralytics needs.
 
@@ -107,8 +152,7 @@ def resolve_weights(model_id, trust=False):
     if "/" not in model_id:
         return model_id
 
-    owner = model_id.split("/", 1)[0].lower()
-    if owner not in TRUSTED_PUBLISHERS and not trust:
+    if needs_trust(model_id) and not trust:
         print("REFUSED: %s is not a known publisher." % model_id, file=sys.stderr)
         print("  Its weights are a .pt pickle, and loading one runs the code inside it.",
               file=sys.stderr)
@@ -116,6 +160,8 @@ def resolve_weights(model_id, trust=False):
               file=sys.stderr)
         print("  Pass --trust-weights if you have checked this repo and accept that.",
               file=sys.stderr)
+        print("  Or leave the model flag out: no task's default is a pickle from an "
+              "untrusted publisher.", file=sys.stderr)
         raise SystemExit(2)
 
     import urllib.request
@@ -592,6 +638,18 @@ def adapter_seg(frames, label_map, a):
     # deliberately use different thresholds, because a wrong addition is a
     # fresh error an annotator has to find, which a wrong vouch is not.
     det_conf = min(a.corroborate_conf, a.recover_conf)
+    # Class repair (repaired_class). Only on instances, so not on the semantic
+    # path where one region is a whole class; only between classes the
+    # detector is already asked to check; only into a label the job has. With
+    # no detector loaded nothing is checked, so `checked` is empty and the two
+    # lines after it stop before they reach for the detector's names.
+    repair = panoptic and getattr(a, "repair_classes", True)
+    checked = (check | strict) & set(label_map)
+    ride = (repair and {"person", RIDER} <= checked
+            and can_ride(detector.names, label_map))
+    swap = (repair and set(TWO_WHEELERS) <= checked
+            and set(TWO_WHEELERS) <= {fix(n) for n in detector.names.values()})
+    renamed = {}
     verdicts = {}
     stray = 0
     recovered, unrecovered = [], []
@@ -618,7 +676,7 @@ def adapter_seg(frames, label_map, a):
                 if m.any():
                     regions.append((name, m))
 
-        det_by_class, det_persons = {}, []
+        det_by_class, det_persons, det_bikes = {}, [], []
         if detector is not None:
             got = detector.predict(np.array(img)[:, :, ::-1],
                                    conf=det_conf, verbose=False)[0]
@@ -630,6 +688,8 @@ def adapter_seg(frames, label_map, a):
                     det_by_class.setdefault(nm, []).append(box)
                 if nm in ("pedestrian", "person"):
                     det_persons.append((box, c))
+                elif nm in TWO_WHEELERS:
+                    det_bikes.append((box, c, nm))
 
         vmaps = [j(img) for j in judges]
         cut = int(H * (1.0 - a.ignore_bottom)) if a.ignore_bottom > 0 else None
@@ -644,7 +704,11 @@ def adapter_seg(frames, label_map, a):
                 and (not a.wanted or "person" in a.wanted)):
             person_union = np.zeros((H, W), dtype=bool)
             for nm_r, mk_r in regions:
-                if nm_r == "person":
+                # A rider is a person the segmenter DID outline. While only
+                # "person" counted here, every rider the detector boxed was
+                # reported as missed: 49 of the 58 "left to draw by hand"
+                # lines on 36 street photos, measured 2026-11-21.
+                if nm_r in ("person", RIDER):
                     person_union |= mk_r
             jperson = recover_judge(img) == CITYSCAPES19.index("person")
             for box, conf in find_orphans(person_union, det_persons,
@@ -665,7 +729,14 @@ def adapter_seg(frames, label_map, a):
                 rescued.append((box, conf, pieces))
         frame_start = len(shapes)
         n = 0
-        for name, mask in regions:
+        for seen, mask in regions:
+            # `seen` is the segmenter's word for the region, `name` the class
+            # it is written as. They differ only where the detector corrected
+            # the class.
+            name, thin = seen, False
+            if (ride and seen == "person") or (swap and seen in TWO_WHEELERS):
+                name, thin = repaired_class(seen, ck.mask_bbox(mask), det_persons,
+                                            det_bikes, a.corroborate_conf)
             if a.wanted and name not in a.wanted:
                 continue
             if name not in label_map:
@@ -679,10 +750,13 @@ def adapter_seg(frames, label_map, a):
                 if not mask.any():
                     continue
             if judges:
-                agree = judge_region(name, mask, vmaps)
-                scores.setdefault(name, []).append(agree)
+                # The vote is on the class the segmenter proposed, as it was
+                # before any repair: the judges are segmenters with the same
+                # habits, and a region must not be voted out for being renamed.
+                agree = judge_region(seen, mask, vmaps)
+                scores.setdefault(seen, []).append(agree)
                 if agree < a.min_agreement:
-                    rejected[name] = rejected.get(name, 0) + 1
+                    rejected[seen] = rejected.get(seen, 0) + 1
                     continue
             verdict, score = region_verdict(name, ck.mask_bbox(mask),
                                             det_by_class, check, strict)
@@ -690,6 +764,10 @@ def adapter_seg(frames, label_map, a):
                 tally = verdicts.setdefault(name, {})
                 tally["drop"] = tally.get("drop", 0) + 1
                 continue
+            if thin:
+                # A class changed on evidence that wants a second look is
+                # never written as confirmed, whatever the boxes say.
+                verdict, score = "review", SCORE_REVIEW
             # One mask per region, or one polygon per piece of it; see
             # mask_shapes for what each costs.
             pieces = mask_shapes(a.task, label_map[name], f["index"], mask,
@@ -714,6 +792,10 @@ def adapter_seg(frames, label_map, a):
             if verdict != "unchecked" and pieces:
                 tally = verdicts.setdefault(name, {})
                 tally[verdict] = tally.get(verdict, 0) + 1
+            if name != seen and pieces:
+                moved = renamed.setdefault((seen, name), [0, 0])
+                moved[0] += 1
+                moved[1] += int(thin)
         for box, conf, pieces in rescued:
             for sh in pieces:
                 # A recovery is new geometry from the second model, never the
@@ -744,6 +826,8 @@ def adapter_seg(frames, label_map, a):
               "(score %.1f), %d dropped as unconfirmed"
               % (name, v.get("confirmed", 0), v.get("review", 0),
                  SCORE_REVIEW, v.get("drop", 0)), file=sys.stderr)
+    for line in repair_notes(renamed):
+        print("  " + line, file=sys.stderr)
     if stray:
         print("  %d piece(s) of confirmed regions left for review: no detector "
               "box holds them" % stray, file=sys.stderr)
@@ -856,14 +940,357 @@ def box_score(agree):
     """CVAT score for a box from its judge agreement.
 
     Confirmed when at least half the judges hold the same box, review
-    otherwise. MEASURED on segtest with yolo11n proposing and yolo11s judging:
-    of 40 boxes the judge left 4 unconfirmed, and all 4 needed an annotator:
-    an SUV called bus, the roof of a bus called car, a "bus" spanning an empty
+    otherwise. Agreement is symmetric: the same pairs of boxes agree
+    whichever detector proposes, so the roles decide only whose one-sided
+    boxes get written. MEASURED twice.
+
+    2026-11-16, yolo11n proposing and yolo11s judging on segtest: of 40 boxes
+    the judge left 4 unconfirmed, and all 4 needed an annotator: an SUV
+    called bus, the roof of a bus called car, a "bus" spanning an empty
     median, and a real pedestrian boxed from the head to the waist only. The
     detector's own confidence could not have found them; three of the four
     sat between 0.62 and 0.67.
+
+    2026-11-22, both ways round on 50 photos, every one-sided box judged by
+    eye: of the 68 boxes only yolo11n held, 38 were right; of the 199 only
+    yolo11s held, 159 were. So yolo11s proposes now and yolo11n judges
+    (default_judges). That changes what a review score says. It used to mark
+    a box about as often wrong as right; now it marks a box only one detector
+    saw, and about three in four of those are fine. On segtest it is 16 of 52
+    boxes, 15 of them right.
     """
     return SCORE_CONFIRMED if agree >= 0.5 else SCORE_REVIEW
+
+
+# --------------------------------------------------------------------------
+# riders
+# --------------------------------------------------------------------------
+
+# BDD100K calls a person on a bicycle or motorcycle a rider. A COCO detector
+# has no such word and says person for everyone, so on a job with a rider
+# label every rider came out as pedestrian: 139 of 139 on the photos this was
+# measured on (2026-11-21: the tool's fixtures, 36 street photos from the
+# Day 8 lab and 250 COCO photos, each candidate judged by eye).
+#
+# The rule: a person is a rider when a two-wheeler box sits under them in
+# riding position (riding(), below). A box cannot tell a rider from someone
+# standing right behind a parked bike, so the call comes in two strengths,
+# by the confidence of the surest two-wheeler the person is on.
+#   RIDER_FLOOR  under this a two-wheeler box is no evidence at all. At 0.10
+#                and 0.05 the rule began calling people riders over phantom
+#                bikes: a pair of patterned trousers, two walkers in black.
+#   RIDER_SURE   from here up, and with the judge agreeing, the call stands.
+#                Under it the box is scored for review. The surest two-wheeler
+#                under any pedestrian wrongly called a rider scored 0.43.
+# With yolo11s proposing and yolo11n judging, the default since 2026-11-22,
+# of 156 riders: 70 confirmed and no pedestrian among them, 49 more labelled
+# rider and flagged for review along with 5 pedestrians, 37 left as
+# pedestrian because no two-wheeler was boxed under them. The other way
+# round, as first measured: 52, 42 with 5 pedestrians, and 45, of 139.
+# Thresholds chosen on one half of the street photos gave no confirmed error
+# on the other half.
+RIDER = "rider"
+TWO_WHEELERS = ("bicycle", "motorcycle")
+PERSON_LIKE = ("pedestrian", "person", RIDER)
+RIDER_FLOOR = 0.15
+RIDER_SURE = 0.50
+
+
+def riding(person, bike):
+    """Is the person box on the two-wheeler box? Both [x1, y1, x2, y2]. Pure.
+
+    Four things, each read off the riders measured. The boxes share at least
+    half the width of the narrower one. The person's head is above the bike's
+    top. The person's box ends inside the bike's height: at least 15% down
+    from its top, and no more than 5% below its bottom, because a pedestrian
+    in front of a bike stands lower than its wheels. And the person is 0.8 to
+    2.2 times as tall as the bike, which keeps out someone far behind a near
+    bike and someone near in front of a far one.
+    """
+    px1, py1, px2, py2 = person
+    mx1, my1, mx2, my2 = bike
+    pw, ph, mw, mh = px2 - px1, py2 - py1, mx2 - mx1, my2 - my1
+    if min(pw, ph, mw, mh) <= 0:
+        return False
+    if min(px2, mx2) - max(px1, mx1) < 0.5 * min(pw, mw):
+        return False
+    if not py1 < my1:
+        return False
+    if py2 < my1 + 0.15 * mh or py2 > my2 + 0.05 * mh:
+        return False
+    return 0.8 <= ph / mh <= 2.2
+
+
+def rider_evidence(person, bikes):
+    """How sure it is that this person is riding: the confidence of the surest
+    two-wheeler they are on, or 0.0. Pure. bikes is [(box, confidence)]."""
+    return max([c for box, c in bikes if c >= RIDER_FLOOR and riding(person, box)] or [0.0])
+
+
+def can_ride(names, label_map):
+    """Should people on two-wheelers be called riders, for this detector on
+    this job? Pure. names is the detector's {class id: name}.
+
+    Only when the job has a rider label to write to, the detector has no rider
+    class of its own (one trained on BDD100K does, and knows better than a box
+    rule), and it can see both people and two-wheelers.
+    """
+    have = {fix(n) for n in names.values()}
+    return (RIDER in label_map and RIDER not in have and "person" in have
+            and any(t in have for t in TWO_WHEELERS))
+
+
+def named_boxes(res, names, conf, label_map, ride):
+    """One detector's boxes on one frame as [(label name, box, rider evidence)].
+
+    Boxes under `conf` are left out. With `ride`, the frame was predicted down
+    to RIDER_FLOOR: a two-wheeler under `conf` is never written as a shape,
+    but it still counts as evidence that the person above it is riding.
+    """
+    boxes = [(fix(names[int(b.cls)]), [float(v) for v in b.xyxy[0]], float(b.conf))
+             for b in res.boxes]
+    bikes = [(xy, c) for raw, xy, c in boxes if raw in TWO_WHEELERS] if ride else []
+    out = []
+    for raw, xy, c in boxes:
+        if c < conf:
+            continue
+        name, evidence = job_label_name(raw, label_map), 0.0
+        if raw == "person":          # with the rule off no two-wheelers were gathered
+            evidence = rider_evidence(xy, bikes)
+            if evidence:
+                name = RIDER
+        out.append((name, xy, evidence))
+    return out
+
+
+def judge_seen(name, box, judge_boxes, thr):
+    """Fraction of judges holding a box of the same OBJECT overlapping by >= thr.
+
+    judge_box asks for the same class. For a person that is too strict once
+    riders exist: the proposer's rider and a judge's pedestrian are one person
+    the two disagree about, and --min-agreement must not delete a real person
+    over that. So pedestrian, person and rider count as one object here, and
+    the disagreement about the class only sends the box to review.
+    """
+    if name not in PERSON_LIKE:
+        return judge_box(name, box, judge_boxes, thr)
+    if not judge_boxes:
+        return 1.0
+    hits = sum(1 for jb in judge_boxes
+               if any(n in PERSON_LIKE and iou(box, xy) >= thr for n, xy in jb))
+    return hits / float(len(judge_boxes))
+
+
+# --------------------------------------------------------------------------
+# class repair in seg
+# --------------------------------------------------------------------------
+
+# The segmenter learned its classes on Cityscapes, German streets. On street
+# photos full of scooters it writes many of them as bicycle and most of the
+# people riding them as person. MEASURED 2026-11-21 on 70 photos, 36 of them
+# busy street scenes from the Day 8 lab, every region below judged by eye:
+#   two-wheelers  of 48 bicycle regions that only a detector motorcycle box
+#                 covered, 44 were scooters or motorbikes. No motorcycle
+#                 region needed the opposite change.
+#   people        of 160 riders the segmenter called 99 person and 61 rider.
+#                 Where it did say rider it was right 61 times in 62.
+# The detector is a second opinion that is right about both, so these two
+# classes are corrected from it and nothing else is touched.
+#
+# TWO-WHEELERS. A bicycle or motorcycle region is written as the other kind
+# when a detector box of that kind covers it (confidence RIDER_FLOOR or more)
+# and no box of its own kind does. 42 of the 44 put right and 2 made wrong,
+# both pedal cyclos the detector calls motorcycle at 0.66 and 0.72. Confidence
+# does not tell those apart, so EVERY such change is scored for review. "No
+# box of its own kind" is there for a reason: a motorbike parked behind a
+# bicycle sits inside the bicycle's box, and letting the surest covering box
+# speak turned that correct motorcycle into a bicycle.
+#
+# PEOPLE. A person region is matched to the detector person whose box overlaps
+# the region's box most, and that person is asked the bbox question,
+# rider_evidence(). The fit has to reach REPAIR_MATCH as IoU. Under 0.3 a
+# woman standing behind a rider took his box and came out a sure rider, and
+# scraps of a vendor walking her bicycle followed. Of the 99 riders called
+# person: 35 written rider on sure evidence with no pedestrian among them, 38
+# more on thin evidence along with 7 pedestrians and scored for review, 26
+# left as person.
+#
+# On 250 COCO photos, another world with real bicycles in it, the two rules
+# together changed 5 of 686 person, bicycle and motorcycle regions: 4 right,
+# and 1 pedestrian among parked scooters called rider on thin evidence. No
+# real bicycle was renamed.
+# NOT MEASURED: the course's own frames. And 117 more person regions near a
+# two-wheeler were never judged, because no rule reaches them, so "26 left"
+# is a floor.
+REPAIR_MATCH = 0.3
+
+
+def two_wheeler_class(name, box, det_bikes, floor):
+    """The class a bicycle or motorcycle region is written as. Pure.
+
+    `box` is the region's inclusive pixel box, det_bikes is
+    [(box, confidence, class)] and `floor` the vouching floor. The other
+    kind's name comes back when a box of that kind covers the region and no
+    box of the region's own kind does; otherwise `name`.
+    """
+    if name not in TWO_WHEELERS or box is None:
+        return name
+    other = TWO_WHEELERS[1 - TWO_WHEELERS.index(name)]
+    own = [b for b, c, k in det_bikes if k == name and c >= floor]
+    if corroboration(box, own) >= 0.5:
+        return name
+    theirs = [b for b, c, k in det_bikes if k == other and c >= max(floor, RIDER_FLOOR)]
+    return other if corroboration(box, theirs) >= 0.5 else name
+
+
+def region_rider_evidence(box, det_persons, det_bikes, floor):
+    """How sure it is that a person region is someone riding, or 0.0. Pure.
+
+    The region (inclusive pixel box) is matched to the detector person,
+    [(box, confidence)], whose box overlaps it most; the two must reach
+    REPAIR_MATCH as IoU. That person's rider_evidence() is the answer.
+    """
+    if box is None:
+        return 0.0
+    l, t, r, b = box
+    mine = [l, t, r + 1, b + 1]          # inclusive pixel box -> continuous extent
+    fit, who = 0.0, None
+    for pbox, c in det_persons:
+        if c >= floor and iou(mine, pbox) > fit:
+            fit, who = iou(mine, pbox), pbox
+    if who is None or fit < REPAIR_MATCH:
+        return 0.0
+    return rider_evidence(who, [(bx, c) for bx, c, _ in det_bikes])
+
+
+def repaired_class(name, box, det_persons, det_bikes, floor):
+    """The class a segmenter region is written as, and whether the change is
+    one to look at again: (class, thin). Pure.
+
+    A person on a two-wheeler becomes rider, thin when the evidence is under
+    RIDER_SURE. A bicycle or motorcycle that only the other kind of box
+    covers becomes that kind, always thin. Anything else comes back as it was.
+    """
+    if name == "person":
+        evidence = region_rider_evidence(box, det_persons, det_bikes, floor)
+        if evidence:
+            return RIDER, evidence < RIDER_SURE
+        return name, False
+    other = two_wheeler_class(name, box, det_bikes, floor)
+    return other, other != name
+
+
+def repair_notes(renamed):
+    """The lines that say what class repair changed. Pure.
+
+    renamed is {(the segmenter's class, the class written): [regions, thin]}.
+    """
+    out = []
+    riders = renamed.get(("person", RIDER))
+    if riders:
+        out.append("%d person region(s) on a two-wheeler written as rider, %d of them "
+                   "on thin evidence and scored %.1f for review"
+                   % (riders[0], riders[1], SCORE_REVIEW))
+    swaps = sorted((k, v[0]) for k, v in renamed.items() if k[0] in TWO_WHEELERS)
+    if swaps:
+        out.append("%d two-wheeler region(s) written as the class the detector saw (%s), "
+                   "scored %.1f for review"
+                   % (sum(n for _, n in swaps),
+                      ", ".join("%d %s to %s" % (n, was, now) for (was, now), n in swaps),
+                      SCORE_REVIEW))
+    return out
+
+
+def frame_list(numbers, show=10):
+    """Frame numbers as text: the first `show` of them, then how many more. Pure."""
+    listed = ", ".join(str(n) for n in numbers[:show])
+    if len(numbers) > show:
+        listed += " and %d more" % (len(numbers) - show)
+    return listed
+
+
+def dropped_note(lost):
+    """One line for detections whose class has no label in the job, or None.
+    Pure. `lost` is class name -> how many were thrown away.
+
+    This used to be a list of every class the model knows and the job lacks,
+    printed before the first frame. With COCO weights that is some seventy
+    names on every run, banana and toothbrush among them. What a reader needs
+    is what was actually thrown away, most frequent first.
+    """
+    if not lost:
+        return None
+    parts = ", ".join("%s %d" % kv for kv in sorted(lost.items(), key=lambda kv: (-kv[1], kv[0])))
+    return ("note: %d detection(s) of a class with no label here were dropped: %s"
+            % (sum(lost.values()), parts))
+
+
+# --------------------------------------------------------------------------
+# the recording car
+# --------------------------------------------------------------------------
+
+# A dashcam films over its own bonnet, or over its dashboard through the
+# glass, and a COCO detector calls that band along the bottom of the frame a
+# car. MEASURED 2026-11-22 on 22 BDD100K frames (6 from the Day 3 lab, 16 from
+# the Day 11 lab), every frame looked at: the recording car shows on 16 of
+# them. yolo11s boxed it as car on 4, at 0.30 to 0.63, and yolo11n held the
+# same box on 2 of the 4, so two went out as confirmed.
+#
+# The course's guideline for boxes has no rule for the recording car. What it
+# does say is that a case with no rule goes to review and that nobody invents
+# one (its issue type UNCERTAIN_SCOPE, and the reviewer's line on escalation),
+# and the course's road guideline says the car's own body is not labelled. So
+# the box is kept, scored for review whatever a judge said, and the run names
+# the frames. Deleting it would be this tool inventing the rule.
+#
+# The box is told by where it sits, as shares of the frame:
+#   OWN_CAR_WIDE  it runs at least this much of the width. The six boxes the
+#                 two detectors drew on a bonnet were 0.98 to 1.00 wide. The
+#                 widest real object on 93 pictures was a lorry at 0.86, and
+#                 that one filled the frame's height as well.
+#   OWN_CAR_GAP   its bottom edge is within this of the frame's bottom (0.007
+#                 to 0.017 measured).
+#   OWN_CAR_TOP   its top edge is below this, so it lies in the lower half
+#                 (0.73 to 0.83 measured).
+# Asked down to a confidence of 0.05, the two detectors drew 5,041 boxes on
+# those 93 pictures. The rule picked 18 of them: every one was on a recording
+# car, 12 different cars in all, and it picked no other box.
+# NOT MEASURED: the course's own frames; a camera on a motorbike or in a lorry
+# cab, whose own parts may not run the whole width; and --task tracking, where
+# the same box would become a track (there is no dashcam video on this
+# machine). The three numbers were set after every example had been looked
+# at, so no picture was held back to test them on.
+OWN_CAR_WIDE = 0.9
+OWN_CAR_GAP = 0.03
+OWN_CAR_TOP = 0.5
+OWN_CAR = ("a box along the bottom of the frame looks like the recording car's own bonnet; "
+           "the box guideline has no rule for it, so delete it or ask the mentor")
+
+
+def own_car_box(box, width, height):
+    """Does this box sit where the recording car's own bonnet does? Pure.
+
+    `box` is [x1, y1, x2, y2] in the pixels of a frame `width` by `height`.
+    True when it runs OWN_CAR_WIDE of the width, reaches the bottom edge and
+    starts in the lower half. The class is not asked: whatever a detector
+    calls that band, it is not traffic.
+    """
+    x1, y1, x2, y2 = box
+    if width <= 0 or height <= 0:
+        return False
+    return (x2 - x1 >= OWN_CAR_WIDE * width and y2 >= (1.0 - OWN_CAR_GAP) * height
+            and y1 >= OWN_CAR_TOP * height)
+
+
+def own_car_note(own):
+    """One line for the boxes that sit on the recording car. Pure.
+    `own` is {frame number: how many such boxes the frame got}."""
+    frames = sorted(own)
+    return ("  %d box(es) on %d frame(s) run along the bottom of the frame from side to side, "
+            "as the recording car's own bonnet does: frame %s. Scored %.1f for review whatever "
+            "the judge said. The course's box guideline has no rule for the recording car, so "
+            "delete them or ask the mentor; --report lists these frames as suspect"
+            % (sum(own.values()), len(frames), frame_list(frames), SCORE_REVIEW))
 
 
 def adapter_bbox(frames, label_map, a):
@@ -875,7 +1302,8 @@ def adapter_bbox(frames, label_map, a):
         print("%d judge detector(s): %s" % (len(judges), ", ".join(a.ensemble)), file=sys.stderr)
     else:
         print("no judge detector, so boxes carry no review score; "
-              "--ensemble yolo11s.pt adds one", file=sys.stderr)
+              "leave --ensemble out and the registry's judge checks them",
+              file=sys.stderr)
     # Only a class every judge can NAME gets a verdict. A box whose class the
     # judges have no word for (rider, say, under a COCO judge) could never be
     # confirmed, so it would land in review whatever the box was like, and
@@ -885,39 +1313,62 @@ def adapter_bbox(frames, label_map, a):
         # adapter_tracking needs it too and a closure is invisible from there.
         return job_label_name(raw, label_map)
 
+    # People on two-wheelers become riders where that applies (see RIDER_FLOOR).
+    # Each detector is asked on its own, and one that can call riders can also
+    # vote on them.
+    riders_on = getattr(a, "riders", True)
+    ride = riders_on and can_ride(names, label_map)
+    judge_rides = [riders_on and can_ride(j.names, label_map) for j in judges]
     vocab = (set.intersection(*[{job_name(fix(n)) for n in j.names.values()}
-                                for j in judges]) if judges else set())
-    unmapped = sorted({n for n in {fix(x) for x in names.values()}
-                       if job_name(n) not in label_map})
-    if unmapped:
-        print("note: this job has no label for %s - those detections are dropped"
-              % ", ".join(unmapped), file=sys.stderr)
-    shapes, totals, rejected, scores = [], {}, {}, {}
+                                | ({RIDER} if rides else set())
+                                for j, rides in zip(judges, judge_rides)])
+             if judges else set())
+    shapes, totals, rejected, scores, lost = [], {}, {}, {}, {}
     verdicts = {"confirmed": 0, "review": 0, "unchecked": 0}
+    riders = thin = 0
+    own = {}                               # frame number -> boxes on the recording car
     for f in frames:
         img = np.array(f["load"]())[:, :, ::-1]          # PIL RGB -> cv2 BGR
-        res = model.predict(img, conf=a.conf, verbose=False)[0]
+        # Asked down to RIDER_FLOOR where riders are being looked for, so a
+        # faint two-wheeler can be seen. Boxes at a.conf or more come out the
+        # same either way: measured identical on all 106 fixture frames.
+        res = model.predict(img, conf=min(a.conf, RIDER_FLOOR) if ride else a.conf,
+                            verbose=False)[0]
         judge_boxes = []
-        for j in judges:
-            jr = j.predict(img, conf=a.conf, verbose=False)[0]
-            judge_boxes.append([(job_name(fix(j.names[int(b.cls)])),
-                                 [float(v) for v in b.xyxy[0]]) for b in jr.boxes])
+        for j, rides in zip(judges, judge_rides):
+            jr = j.predict(img, conf=min(a.conf, RIDER_FLOOR) if rides else a.conf,
+                           verbose=False)[0]
+            judge_boxes.append([(jn, xy) for jn, xy, _ in
+                                named_boxes(jr, j.names, a.conf, label_map, rides)])
         n = 0
-        for b in res.boxes:
-            name = job_name(fix(names[int(b.cls)]))
+        for name, (x1, y1, x2, y2), evidence in named_boxes(res, names, a.conf, label_map, ride):
             if a.wanted and name not in a.wanted:
                 continue
             if name not in label_map:
+                lost[name] = lost.get(name, 0) + 1
                 continue
-            x1, y1, x2, y2 = [float(v) for v in b.xyxy[0]]
             score = None
             if judges and name in vocab:
                 agree = judge_box(name, [x1, y1, x2, y2], judge_boxes, a.iou_match)
                 scores.setdefault(name, []).append(agree)
-                if agree < a.min_agreement:
+                if judge_seen(name, [x1, y1, x2, y2], judge_boxes, a.iou_match) < a.min_agreement:
                     rejected[name] = rejected.get(name, 0) + 1
                     continue
                 score = box_score(agree)
+            if evidence:
+                riders += 1
+                if evidence < RIDER_SURE:
+                    # A rider on thin evidence is worth a look whatever a judge said.
+                    thin += 1
+                    score = SCORE_REVIEW
+            if own_car_box([x1, y1, x2, y2], img.shape[1], img.shape[0]):
+                # Not traffic, and a judge that holds the same box has only made
+                # the same mistake: its agreement confirms nothing here.
+                number = ck.frame_number(f)
+                if number not in own:
+                    note(a, f, "suspect", OWN_CAR)
+                own[number] = own.get(number, 0) + 1
+                score = SCORE_REVIEW
             sh = ck.rectangle(label_map[name], f["index"], x1, y1, x2, y2)
             if score is not None:
                 sh["score"] = score
@@ -929,6 +1380,13 @@ def adapter_bbox(frames, label_map, a):
             n += 1
         print("  frame %3d  %-28s %3d boxes" % (ck.frame_number(f), f["name"][-28:], n),
               file=sys.stderr)
+    if lost:
+        print(dropped_note(lost), file=sys.stderr)
+    if riders:
+        print("  %d person(s) on a two-wheeler labelled rider, %d of them on thin evidence "
+              "and scored %.1f for review" % (riders, thin, SCORE_REVIEW), file=sys.stderr)
+    if own:
+        print(own_car_note(own), file=sys.stderr)
     if judges:
         report_agreement(scores, rejected, a.min_agreement)
         print("  boxes: %d confirmed by a judge, %d left for review (score %.1f), "
@@ -1024,7 +1482,7 @@ def adapter_pose(frames, label_map, a):
     # have to find and delete. Leaving them out means a point's place in the
     # list no longer names its joint; `skeleton` keeps every joint by name and
     # marks the hidden ones outside, so use it when that matters.
-    target = a.point_label or "person"
+    target = a.point_label or POINT_TASK_LABEL["pose"]
     if target not in label_map:
         raise SystemExit(
             "this job has no label called %r. Labels here: %s\n"
@@ -1032,6 +1490,14 @@ def adapter_pose(frames, label_map, a):
             % (target, ", ".join(sorted(label_map))))
     shapes, totals, rejected, scores = [], {}, {}, {}
     dropped = hidden = 0
+    # NO INPUT SIZE IS PASSED, ON PURPOSE (backlog P6, measured 2026-11-21 on
+    # 66 photos). The model looks at 640 on the long side. A larger size finds
+    # more small people (217 figures at 640, 348 at 1280) and takes close-up
+    # people apart: the two close-up fixtures go from whole figures of 13 and
+    # 11 joints to scraps of 3 and 4, and the figure count stays 2 while that
+    # happens. Close-ups are what the course's pose job is made of, and its
+    # guideline wants one skeleton, the driver's. regress.py counts the joints
+    # seen for this reason. skeleton makes the same call for the same reason.
     for f in frames:
         img = np.array(f["load"]())[:, :, ::-1]
         res = model.predict(img, conf=a.conf, verbose=False)[0]
@@ -1131,6 +1597,17 @@ def ensure_litert_model(kind):
     return dest
 
 
+def _twinlite():
+    """The TwinLiteNet interpreter, made and allocated without LiteRT's
+    chatter. Both of its heads, lane lines and drivable area, start here."""
+    from ai_edge_litert.interpreter import Interpreter
+    tflite_path = ensure_litert_model("twinlite")     # a first-run download reports itself first
+    with quiet_native():
+        it = Interpreter(model_path=tflite_path)
+        it.allocate_tensors()
+    return it
+
+
 # TwinLiteNet's area head is blocky: its edges come out in steps of about
 # 8 px at the model's 640x360, and tracing them pixel by pixel gave polygons
 # that looked like staircases. Each region's own mask is therefore blurred and
@@ -1178,9 +1655,7 @@ def adapter_drivable(frames, label_map, a):
     physically touch they form one component and everything is called direct.
     That case is reported so it is visible rather than silent.
     """
-    from ai_edge_litert.interpreter import Interpreter
-    it = Interpreter(model_path=ensure_litert_model("twinlite"))
-    it.allocate_tensors()
+    it = _twinlite()
     inp = it.get_input_details()[0]
     outs = it.get_output_details()
     need = ["area/direct", "area/alternative"]
@@ -1291,7 +1766,138 @@ DEFAULT_HAND_CONF = 0.3
 DEFAULT_FACE_CONF = 0.3
 
 
+# --------------------------------------------------------------------------
+# native log chatter
+# --------------------------------------------------------------------------
+
+# What MediaPipe and LiteRT print on every start. Measured 2026-11-21 on
+# mediapipe 1.2.3: 24 of the 38 stderr lines of a hand run, 5 of 18 for face,
+# 1 for drivable. No environment variable removes them: GLOG_minloglevel,
+# TF_CPP_MIN_LOG_LEVEL and ABSL_MIN_LOG_LEVEL were each tried and the count
+# stayed at 24. Only these shapes are dropped: an INFO line from LiteRT
+# setting up or tearing down, the XNNPACK notice, the "logging before
+# InitGoogle" banner, and a warning from one of four named source files. Any
+# other line, and every error, is printed as it came.
+NATIVE_NOISE = re.compile(
+    rb"^(?:INFO: \[(?:environment|accelerator_registry|cpu_registry|compiled_model)\.cc:\d+\] "
+    rb"|INFO: Created TensorFlow Lite XNNPACK delegate for CPU\."
+    rb"|WARNING: Logging before InitGoogle\(\) is written to STDERR"
+    rb"|W0000 \S+ +\d+ (?:inference_feedback_manager|face_landmarker_graph"
+    rb"|inference_runner_litert|landmark_projection_calculator)\.cc:\d+\] )")
+_NATIVE_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def quiet_native():
+    """Run native model code with its start-up chatter kept off stderr.
+
+    The chatter is written by C++ straight to file descriptor 2, where nothing
+    in Python's logging can reach it. While this block runs, descriptor 2
+    points at a temporary file. Afterwards the lines matching NATIVE_NOISE are
+    dropped and the rest goes to the real stderr in the order it came. If the
+    block raises, nothing is dropped.
+
+    One thread at a time: descriptor 2 belongs to the whole process, so two
+    threads swapping it at once could leave it pointing at a deleted file. A
+    window opened inside another by the same thread swaps it once more and
+    puts it back, which changes nothing.
+
+    ANNOTATE_NATIVE_LOG=1 switches all of this off. Use it if a model ever
+    dies without saying why, because a hard crash inside the block takes the
+    captured lines with it.
+    """
+    if os.environ.get("ANNOTATE_NATIVE_LOG"):
+        yield
+        return
+    with _NATIVE_LOCK:
+        saved = tmp = None
+        ready = False
+        try:
+            if sys.stderr is not None:
+                sys.stderr.flush()
+            saved = os.dup(2)
+            tmp = tempfile.TemporaryFile()
+            os.dup2(tmp.fileno(), 2)
+            ready = True
+        except (OSError, ValueError, AttributeError):
+            # No usable descriptor 2 (a windowless host, a closed stream):
+            # the block runs as it is.
+            if tmp is not None:
+                tmp.close()
+            if saved is not None:
+                os.close(saved)
+        if not ready:
+            yield
+            return
+        failed = False
+        try:
+            yield
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            try:
+                if sys.stderr is not None:
+                    sys.stderr.flush()
+            except (OSError, ValueError):
+                pass
+            os.dup2(saved, 2)
+            os.close(saved)
+            tmp.seek(0)
+            lines = tmp.read().splitlines(True)
+            tmp.close()
+            keep = lines if failed else [l for l in lines if not NATIVE_NOISE.match(l)]
+            if keep:
+                os.write(2, b"".join(keep))
+
+
+class _Quiet(object):
+    """A MediaPipe landmarker whose first call and whose end run quietly.
+
+    All the chatter measured came at creation, on the first detect() and at
+    tear-down. A second detect() printed nothing, so later calls go straight
+    to the model and descriptor 2 is left alone while the frames are worked.
+    """
+
+    def __init__(self, det):
+        self._det = det
+        self._first = True
+
+    def detect(self, image):
+        if self._first:
+            self._first = False
+            with quiet_native():
+                return self._det.detect(image)
+        return self._det.detect(image)
+
+    def close(self):
+        det, self._det = self._det, None
+        if det is not None:
+            with quiet_native():
+                det.close()
+                del det                  # the native side goes inside the window
+
+    def __getattr__(self, name):
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._det, name)
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:                # a finaliser must not raise
+            pass
+
+
 def _mp_landmarker(kind, limit, min_conf=None):
+    """A landmarker for `kind`, made and later used without MediaPipe's chatter."""
+    ensure_mediapipe_model(kind)         # a first-run download reports itself first
+    with quiet_native():
+        mp, det = _mp_landmarker_raw(kind, limit, min_conf)
+    return mp, _Quiet(det)
+
+
+def _mp_landmarker_raw(kind, limit, min_conf=None):
     import mediapipe as mp
     from mediapipe.tasks import python as mp_python
     from mediapipe.tasks.python import vision
@@ -1332,16 +1938,18 @@ def _mp_adapter(kind, frames, label_map, a, default_label, attr):
     scored SCORE_REVIEW, so the hands MediaPipe's default finds come out
     exactly as before and the extra ones sort to the top of the review queue.
     """
-    mp, det = _mp_landmarker(kind, a.max_subjects)
-    extra = None
-    if kind == "hand" and a.hand_conf < MEDIAPIPE_DEFAULT_CONF:
-        extra = _mp_landmarker(kind, a.max_subjects, a.hand_conf)[1]
+    # Asked before any model loads: a wrong label used to cost the whole
+    # start-up before it was mentioned.
     target = a.point_label or default_label
     if target not in label_map:
         raise SystemExit(
             "this job has no label called %r. Labels here: %s. "
             "Pass --point-label to choose one."
             % (target, ", ".join(sorted(label_map))))
+    mp, det = _mp_landmarker(kind, a.max_subjects)
+    extra = None
+    if kind == "hand" and a.hand_conf < MEDIAPIPE_DEFAULT_CONF:
+        extra = _mp_landmarker(kind, a.max_subjects, a.hand_conf)[1]
     shapes, totals = [], {}
     n_pts_seen = set()
     added = 0
@@ -1395,12 +2003,21 @@ def landmark_box(pts):
     return min(xs), min(ys), max(xs), max(ys)
 
 
+# The label each keypoint task writes to when --point-label is not given. On a
+# local folder there is no job to hold it, so main() adds it to the stand-in
+# labels; until 2026-11-21 `--task face --images DIR` loaded its model and then
+# stopped with "this job has no label called 'face'".
+POINT_TASK_LABEL = {"pose": "person", "face": "face", "hand": "hand"}
+
+
 def adapter_face(frames, label_map, a):
-    return _mp_adapter("face", frames, label_map, a, "face", "face_landmarks")
+    return _mp_adapter("face", frames, label_map, a, POINT_TASK_LABEL["face"],
+                       "face_landmarks")
 
 
 def adapter_hand(frames, label_map, a):
-    return _mp_adapter("hand", frames, label_map, a, "hand", "hand_landmarks")
+    return _mp_adapter("hand", frames, label_map, a, POINT_TASK_LABEL["hand"],
+                       "hand_landmarks")
 
 
 
@@ -1523,7 +2140,6 @@ def adapter_lane(frames, label_map, a):
     double yellow from road curb. So the class is required on the command line
     and every polyline gets it; a human still reclassifies each one.
     """
-    from ai_edge_litert.interpreter import Interpreter
     choices = sorted(n for n in label_map if n.startswith("lane/"))
     target = a.lane_label
     if not target:
@@ -1533,8 +2149,7 @@ def adapter_lane(frames, label_map, a):
     if target not in label_map:
         raise SystemExit("no label %r in this job. Available: %s" % (target, ", ".join(choices)))
 
-    it = Interpreter(model_path=ensure_litert_model("twinlite"))
-    it.allocate_tensors()
+    it = _twinlite()
     inp = it.get_input_details()[0]
     outs = it.get_output_details()
     shapes, totals = [], {}
@@ -1572,6 +2187,9 @@ def print_registry(reg):
         print("   %s" % t["why"])
         if t.get("caveat"):
             print("   CAVEAT: %s" % t["caveat"])
+        if t.get("opt_in_model"):
+            print("   OPT-IN: --model %s --trust-weights (%s)"
+                  % (t["opt_in_model"], t.get("opt_in_why") or ""))
     return 0
 
 
@@ -1984,6 +2602,20 @@ def image_sides(points, seen):
     return pts, ok
 
 
+def crowded_note(frames, show=10):
+    """One line for the frames that got more than one skeleton. Pure.
+
+    The course's HumanPose-17 guideline wants one skeleton a picture, the
+    driver's, and counts another as an error. None is removed here, because
+    nothing in a pose model's output says which figure is the driver;
+    framecheck.MANY_BODIES has what was measured. The run says where they are.
+    """
+    return ("  %d frame(s) got more than one skeleton: %s. The course's pose guideline "
+            "wants one a picture, the driver's. Nothing was removed, so delete the others "
+            "in CVAT; --report lists these frames as suspect"
+            % (len(frames), frame_list(frames, show)))
+
+
 def adapter_skeleton(frames, label_map, a):
     """Human pose as a CVAT SKELETON: joints joined by limbs.
 
@@ -2014,8 +2646,11 @@ def adapter_skeleton(frames, label_map, a):
     joint_ids = getattr(a, "joint_ids", None) or placeholder_joint_ids()
 
     shapes, totals, dropped, absent = [], {}, 0, 0
+    crowded = []
     for f in frames:
         img = np.array(f["load"]())[:, :, ::-1]          # PIL RGB -> cv2 BGR
+        # At the model's own input size, like pose: the note in adapter_pose
+        # says what a larger one does to a close-up person.
         res = model.predict(img, conf=a.conf, verbose=False)[0]
         n = 0
         kp = res.keypoints
@@ -2066,11 +2701,15 @@ def adapter_skeleton(frames, label_map, a):
                 n += 1
         if n == 0:
             note(a, f, "info", "the pose model found nobody here")
+        if n > 1:
+            crowded.append(ck.frame_number(f))
         print("  frame %3d  %-28s %3d skeleton(s)"
               % (ck.frame_number(f), f["name"][-28:], n), file=sys.stderr)
     if dropped:
         print("  %d figure(s) had fewer than %d visible joints and were dropped"
               % (dropped, a.min_joints), file=sys.stderr)
+    if crowded:
+        print(crowded_note(crowded), file=sys.stderr)
     if shapes:
         print("  %d joint(s) of %d marked %s, so %.0f%% were visible"
               % (absent, len(shapes) * len(COCO17), a.hidden,
@@ -2582,12 +3221,7 @@ def adapter_tracking(frames, label_map, a):
     names = model.names
     ordered = ordered_frames(frames)
     n_frames = len(ordered)
-    unmapped = sorted({fix(n) for n in names.values()} - set(label_map))
-    if unmapped:
-        print("note: this job has no label for %s - those detections are dropped"
-              % ", ".join(unmapped), file=sys.stderr)
-
-    seen, no_id = {}, 0
+    seen, no_id, lost = {}, 0, {}
     for f in ordered:
         img = np.array(f["load"]())[:, :, ::-1]          # PIL RGB -> cv2 BGR
         res = model.track(img, conf=a.conf, persist=True, tracker=a.tracker,
@@ -2604,6 +3238,7 @@ def adapter_tracking(frames, label_map, a):
             if a.wanted and name not in a.wanted:
                 continue
             if name not in label_map:
+                lost[name] = lost.get(name, 0) + 1
                 continue
             tid = int(b.id)
             x1, y1, x2, y2 = [float(v) for v in b.xyxy[0]]
@@ -2614,6 +3249,8 @@ def adapter_tracking(frames, label_map, a):
         print("  frame %3d  %-28s %3d tracked"
               % (ck.frame_number(f), f["name"][-28:], n), file=sys.stderr)
 
+    if lost:
+        print(dropped_note(lost), file=sys.stderr)
     if no_id:
         print("  %d detection(s) carried no track id and were dropped" % no_id,
               file=sys.stderr)
@@ -2652,10 +3289,252 @@ def adapter_tracking(frames, label_map, a):
     return tracks, totals
 
 
+# The course's 3D guideline's eight labels, in its order. Offline they stand in
+# for a job's labels, as the 2D class lists do for the 2D tasks.
+LIDAR_LABELS = ("Car", "Truck", "Trailer", "Bus", "Construction_vehicle", "Pedestrian",
+                "Two_wheels", "Barrier")
+# Tasks that read point clouds and write 3D geometry. run_problems needs to
+# know without the registry; a test holds this to the registry's "dimension".
+POINT_CLOUD_TASKS = ("lidar3d",)
+# A Car track at least this long may be a pickup, which the guideline counts as
+# a Truck: its size table gives pickups 5.2-6.2 m, SUVs and vans 4.4-5.3 m. The
+# detector calls most pickups car (seen on job 2801), so the run counts them.
+PICKUP_LENGTH = 5.2
+
+
+def job_label(name, label_map):
+    """The id of the job's label called `name`, matched regardless of case and
+    of a space where the job has an underscore, or None. Pure."""
+    if name in label_map:
+        return label_map[name]
+    key = str(name).lower().replace(" ", "_")
+    for k, v in label_map.items():
+        if str(k).lower().replace(" ", "_") == key:
+            return v
+    return None
+
+
+def lidar_min_score(text):
+    """track3d.MIN_SCORE with --lidar-min-score's changes made. Pure.
+
+    "vehicle=0.6,two_wheels=0.5" sets two groups and keeps the rest; "off"
+    leaves a group out. Anything else raises ValueError naming the part.
+    """
+    out = dict(track3d.MIN_SCORE)
+    for part in [p.strip() for p in str(text or "").split(",") if p.strip()]:
+        group, sep, value = part.partition("=")
+        group, value = group.strip(), value.strip().lower()
+        if not sep or group not in out:
+            raise ValueError("%r is not GROUP=SCORE with GROUP one of %s"
+                             % (part, ", ".join(sorted(out))))
+        if value == "off":
+            out[group] = None
+            continue
+        try:
+            score = float(value)
+        except ValueError:
+            raise ValueError("%r: the score must be a number from 0 to 1, or off" % part)
+        if not 0.0 <= score <= 1.0:
+            raise ValueError("%r: the score must be a number from 0 to 1, or off" % part)
+        out[group] = score
+    return out
+
+
+def _min_score_arg(text):
+    try:
+        return lidar_min_score(text)
+    except ValueError as e:
+        raise argparse.ArgumentTypeError(str(e))
+
+
+def lidar_clouds(part):
+    """Each frame's point cloud, checked against the point count CVAT lists
+    for it, which catches files matched to the wrong frames before a model
+    runs. Frames read offline list no count and are not checked."""
+    clouds = []
+    for f in part:
+        try:
+            blob = f["load"]()
+            have = lidar3d.declared_points(blob)
+        except (ValueError, KeyError, IndexError) as e:
+            raise SystemExit("frame %s (%s): not a point cloud this tool can read: %s"
+                             % (ck.frame_number(f), f.get("name"), e))
+        listed = f.get("points")
+        if listed is not None and int(listed) != have:
+            raise SystemExit("frame %s (%s): the file holds %d points where CVAT lists "
+                             "%s, so the files and the frames are out of step. Nothing "
+                             "was written." % (ck.frame_number(f), f.get("name"), have,
+                                               listed))
+        clouds.append(lidar3d.read_pcd(blob))
+    return clouds
+
+
+def adapter_lidar3d(frames, label_map, a):
+    """3D cuboid TRACKS for a point-cloud job, from each frame's LiDAR sweep.
+
+    The frames are cut into the job's sequences by name (track3d.scenes).
+    Within a sequence: lidar3d's CenterPoint finds boxes in every sweep,
+    track3d works out how the recording car moved and links the boxes into
+    tracks, and the tracks that pass track3d.left_out are written, one CVAT
+    track per stretch within the guideline's range, a cuboid on every frame
+    (gaps filled), size locked, closed with an outside shape where it ends.
+
+    What was measured on job 2801, the only data this has met: see
+    track3d.MIN_SCORE. What it does not do: mark occlusion (a gap-filled box
+    may be a missed detection as easily as a hidden object, so none is
+    marked; the run counts them), pre-annotate Two_wheels, or tell a pickup
+    from a car (the run counts the long cars).
+    """
+    import torch
+    floors = getattr(a, "lidar_min_score", None) or track3d.MIN_SCORE
+    min_boxes = getattr(a, "lidar_min_boxes", track3d.MIN_BOXES)
+    total = getattr(a, "total_frames", None) or (max(f["index"] for f in frames) + 1
+                                                 if frames else 0)
+    wanted = {w.lower() for w in a.wanted} if getattr(a, "wanted", None) else None
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    model = lidar3d.load_model(beside_script(a.model), dev)
+    # The second opinion (track3d.CONFIRM says what was measured). Off with
+    # --no-lidar-judge, which is the run as it was before 2026-11-25.
+    judge = None
+    if getattr(a, "lidar_judge", True):
+        judge = pointpillars.load_model(beside_script(os.path.join("models", pointpillars.WEIGHTS)),
+                                        dev)
+    # Claude on the camera pictures (camreview says what was measured). Opt-in:
+    # it spends money and sends one crop per track to Anthropic's API.
+    reviewer, reviewed, relabelled, pictures = None, [], [], {}
+    if getattr(a, "lidar_review", False):
+        print("--lidar-review: one camera crop per track goes to Anthropic's API (%s), about "
+              "$0.01 a track as measured on job 2801" % camreview.MODEL, file=sys.stderr)
+        reviewer = camreview.Reviewer()
+    tracks, totals, dropped = [], {}, {}
+    linked_n = kept_n = split = past = filled = long_cars = 0
+    missing = set()
+    for key, part in track3d.scenes(frames):
+        clouds = lidar_clouds(part)
+        poses, fits = track3d.sequence_poses(clouds)
+        found = [lidar3d.detect(model, c, dev) for c in clouds]
+        seconds = [pointpillars.detect(judge, c, dev) for c in clouds] if judge else None
+        linked = track3d.link(found, poses)
+        linked_n += len(linked)
+        worst = min([share for share, _ in fits[1:]] or [1.0])
+        print("sequence %s: %d frame(s); the recording car moved %.0f m; worst "
+              "sweep-to-sweep alignment matched %.0f%% of the structure points; "
+              "%d track(s) linked"
+              % (key or "-", len(part), float(np.hypot(*poses[-1][:2, 2])),
+                 100.0 * worst, len(linked)), file=sys.stderr)
+        for t in linked:
+            info = track3d.describe(t, poses)
+            reason = track3d.left_out(info, len(part), floors, min_boxes)
+            need = track3d.CONFIRM.get(info["group"])
+            if (reason is None and seconds is not None and need is not None
+                    and track3d.second_opinion(info["boxes"], seconds, info["group"]) < need):
+                reason = "unconfirmed"
+            label = track3d.LABELS.get(info["class"])
+            if reason is None and wanted is not None and label.lower() not in wanted:
+                reason = "classes"
+            if reason:
+                dropped[reason] = dropped.get(reason, 0) + 1
+                continue
+            if reviewer is not None:
+                said = review_track(reviewer, info, part, pictures, label)
+                reviewed.append(said)
+                action, new = camreview.decide(said["verdict"], said["label"], label)
+                if action != "keep":
+                    print("  camera review, %s track from frame %s: %s (%s)"
+                          % (label, ck.frame_number(part[info["first"]]),
+                             "not written" if action == "drop" else "now " + new,
+                             said["reason"][:90]), file=sys.stderr)
+                if action == "drop":
+                    dropped["review"] = dropped.get("review", 0) + 1
+                    continue
+                if action == "relabel":
+                    relabelled.append((label, new))
+                    label = new
+            label_id = job_label(label, label_map)
+            if label_id is None:
+                missing.add(label)
+                continue
+            kept_n += 1
+            runs = track3d.in_range_runs(info["boxes"], track3d.RANGE[info["group"]])
+            split += max(len(runs) - 1, 0)
+            past += len(info["boxes"]) - sum(len(r) for r in runs)
+            for run in runs:
+                shapes = [ck.tracked_shape(
+                    part[k]["index"], "cuboid",
+                    ck.cuboid_3d_points((x, y, z), (0.0, 0.0, yaw % (2.0 * math.pi)), size))
+                    for k, x, y, z, size, yaw, _ in run]
+                filled += sum(1 for b in run if b[6])
+                tracks.append(ck.track(label_id, ck.close_track(shapes, total)))
+                totals[label] = totals.get(label, 0) + 1
+                if label == "Car" and run[0][4][0] >= PICKUP_LENGTH:
+                    long_cars += 1
+    words = {"score": "best box under its group's score", "range": "never within range",
+             "short": "vehicle with too few boxes mid-sequence",
+             "off": "Two_wheels or another group switched off", "classes": "not in --classes",
+             "unconfirmed": "not seen by the second model (PointPillars)",
+             "review": "not real by the camera review"}
+    print("kept %d of %d linked track(s), written as %d CVAT track(s)%s"
+          % (kept_n, linked_n, len(tracks),
+             "; left out: " + ", ".join("%d %s" % (n, words.get(r, r))
+                                        for r, n in sorted(dropped.items()))
+             if dropped else ""), file=sys.stderr)
+    if split:
+        print("  %d track(s) were cut where the object left its range; the guideline "
+              "starts a new track when it comes back" % split, file=sys.stderr)
+    if past:
+        print("  %d cuboid(s) of kept tracks lie past their class's range (vehicles "
+              "50 m, people 40 m, barriers 30 m) and were left out" % past,
+              file=sys.stderr)
+    if filled:
+        print("  %d cuboid(s) fill frames the detector missed. They are not marked "
+              "occluded, because a miss is not always an occlusion: check them"
+              % filled, file=sys.stderr)
+    if long_cars:
+        print("  %d Car track(s) are %.1f m or longer: a pickup is a Truck in the "
+              "guideline's size table, check them" % (long_cars, PICKUP_LENGTH),
+              file=sys.stderr)
+    if missing:
+        print("WARNING: this job has no label for %s, so those tracks were not written"
+              % ", ".join(sorted(missing)), file=sys.stderr)
+    if reviewer is not None:
+        kinds = {}
+        for said in reviewed:
+            kinds[said["verdict"]] = kinds.get(said["verdict"], 0) + 1
+        print("camera review: %d track(s) looked at (%s); %d relabelled%s; %d call(s), %d tokens "
+              "in, %d out, $%.2f"
+              % (len(reviewed), ", ".join("%d %s" % (n, k) for k, n in sorted(kinds.items())),
+                 len(relabelled),
+                 " (" + ", ".join("%s->%s" % p for p in relabelled) + ")" if relabelled else "",
+                 reviewer.calls, reviewer.tokens_in, reviewer.tokens_out,
+                 camreview.cost(reviewer.tokens_in, reviewer.tokens_out)), file=sys.stderr)
+    return tracks, totals
+
+
+def review_track(reviewer, info, part, cache, label):
+    """Claude's verdict on one track, from the camera that sees the detected box
+    in the middle of the track. {verdict, label, reason}; verdict "unreviewed"
+    when the frame has no pictures (offline, or a job without them) or no
+    camera sees the box. cache keeps each frame's pictures for the run."""
+    real = [b for b in info["boxes"] if not b[6]]
+    k, x, y, z, size, yaw, _ = real[len(real) // 2]
+    frame = part[k]
+    if frame.get("pictures") is None:
+        return {"verdict": "unreviewed", "label": "none", "reason": "no camera pictures"}
+    if frame["index"] not in cache:
+        cache[frame["index"]] = frame["pictures"]()
+    cam = camreview.best_cam(x, y)
+    jpeg = cache[frame["index"]].get(cam)
+    if jpeg is None:
+        return {"verdict": "unreviewed", "label": "none", "reason": "no %s picture" % cam}
+    crop = camreview.crop(jpeg, cam, (x, y, z, size, yaw))
+    return reviewer.ask(crop, label, cam, math.hypot(x, y))
+
+
 ADAPTERS = {"seg": adapter_seg, "bbox": adapter_bbox, "pose": adapter_pose,
             "face": adapter_face, "hand": adapter_hand,
             "drivable": adapter_drivable, "lane": adapter_lane,
             "cuboid3d": adapter_cuboid, "tracking": adapter_tracking,
+            "lidar3d": adapter_lidar3d,
             "skeleton": adapter_skeleton,
             "faceskel": adapter_face_skeleton,
             # Same adapter: the model work is identical and only the emission
@@ -2674,6 +3553,14 @@ IGNORE_BOTTOM = {
     "cuboid3d": "drops a cuboid lying wholly below the line",
 }
 
+# What a task that ignores the flag does about the recording car by itself,
+# where it does anything. Said along with the warning, so that someone who
+# passed the flag for the bonnet learns where the bonnet is handled.
+WITHOUT_IGNORE_BOTTOM = {
+    "bbox": "bbox has its own answer for the bonnet: a box that sits on the recording "
+            "car is scored for review by its place in the frame.",
+}
+
 
 def ignore_bottom_warning(task, frac):
     """Warn when --ignore-bottom would be accepted and then do nothing. Pure.
@@ -2683,10 +3570,11 @@ def ignore_bottom_warning(task, frac):
     """
     if not frac or task in IGNORE_BOTTOM:
         return None
-    return ("--ignore-bottom %g has no effect on task %r and is being ignored. "
+    said = ("--ignore-bottom %g has no effect on task %r and is being ignored. "
             "Only these honour it: %s."
             % (frac, task, "; ".join("%s %s" % (k, v)
                                      for k, v in sorted(IGNORE_BOTTOM.items()))))
+    return said + (" " + WITHOUT_IGNORE_BOTTOM[task] if task in WITHOUT_IGNORE_BOTTOM else "")
 
 
 def note(a, frame, level, text):
@@ -2839,6 +3727,26 @@ def run_problems(a):
             and not getattr(a, "report", None)):
         out.append("nothing would happen: pass --push, --clear, --stats, "
                    "--dry-run, --preview, --show or --report")
+    if getattr(a, "task", None) in POINT_CLOUD_TASKS:
+        # Flags whose work is 2D shapes or picks frames apart. Refused rather
+        # than ignored, so nobody believes a run did what it never could.
+        why = (("preview", "--preview draws on images, and a point cloud has none: "
+                           "look at the result in CVAT's 3D view"),
+               ("show", "--show draws on images, and a point cloud has none: look "
+                        "at the result in CVAT's 3D view"),
+               ("clear", "--clear removes shapes and %s writes tracks, so it would "
+                         "remove none of them: delete tracks in CVAT" % a.task),
+               ("report", "--report judges shapes on images and has nothing to say "
+                          "about 3D tracks yet"),
+               ("frames", "--frames would cut a sequence apart, and the recording "
+                          "car's motion is worked out over whole sequences. "
+                          "--limit takes the first N frames"),
+               ("skip_annotated", "--skip-annotated would cut a sequence apart, and "
+                                  "the recording car's motion is worked out over "
+                                  "whole sequences"))
+        for flag, text in why:
+            if getattr(a, flag, None):
+                out.append("%s: %s" % (a.task, text))
     return out
 
 
@@ -2872,17 +3780,33 @@ def unbuilt_refusal(spec, task_name, model):
 DEFAULT_JUDGED = ("bbox",)
 
 
+def default_judges(spec, model):
+    """The registry judge that checks `model` when --ensemble is not given:
+    the first one listed that is not the model itself, as a list of one. Pure.
+    [] when the registry lists no judge, or only the model.
+
+    A judge that IS the model can only agree with it, which would confirm
+    every box and send none to review. The registry lists its judges in order
+    of preference, so whichever detector proposes, another one checks it:
+    yolo11s is judged by yolo11n, yolo11n by yolo11s, anything else by
+    yolo11s. Until 2026-11-22 the registry held one judge, and naming that
+    same model with --model, which is what the guided mode recommended, ran
+    with no judge at all.
+    """
+    mine = os.path.basename(str(model))
+    for m in spec.get("judges") or []:
+        if os.path.basename(m) != mine:
+            return [m]
+    return []
+
+
 def resolve_options(a, spec):
     """Fill in the values derived from the registry and the raw flags. Pure."""
     a.model = a.model or spec["default_model"]
     a.wanted = (both_spellings(c.strip() for c in a.classes.split(","))
                 if a.classes else None)
     if a.ensemble is None and getattr(a, "task", None) in DEFAULT_JUDGED:
-        # A judge that IS the primary model can only agree with it, which
-        # would confirm every box and review none. Leave it out instead.
-        mine = os.path.basename(str(a.model))
-        a.ensemble = [m for m in spec.get("judges") or []
-                      if os.path.basename(m) != mine]
+        a.ensemble = default_judges(spec, a.model)
     else:
         # Given explicitly, "" included, which is how to switch it off.
         a.ensemble = ([m.strip() for m in a.ensemble.split(",") if m.strip()]
@@ -2945,35 +3869,220 @@ def write_preview(frames, shapes, spec, kind, names, out_dir=None, show=False):
         print("preview: %d picture(s) in %s" % (len(frames), out_dir), file=sys.stderr)
 
 
-def main(argv=None):
-    if argv is None:
-        argv = sys.argv[1:]
-    # No arguments used to be an error ("--task is required"). It now starts
-    # the guided mode, which asks the questions and then runs this same
-    # function with the flags it built, so it cannot drift from the CLI.
-    if not argv:
-        import guide
-        return guide.run(main)
-    reg = load_registry()
-    p = argparse.ArgumentParser(description="Pre-annotate a CVAT job, model chosen by task")
-    p.add_argument("--tasks", action="store_true", help="list tasks and the model each uses")
-    p.add_argument("--task", choices=sorted(reg), help="what kind of annotation this job needs")
-    src = p.add_mutually_exclusive_group()
-    src.add_argument("--job", type=int, help="CVAT job id")
-    src.add_argument("--images", help="a local image directory instead")
-    p.add_argument("--host", default="https://cvat.edufun.ai")
-    p.add_argument("--user", help="CVAT username for interactive login")
-    p.add_argument("--model", help="override the task's default model")
-    p.add_argument("--classes", help="only emit these comma-separated class names")
-    p.add_argument("--ensemble", metavar="LIST",
+USAGE = """%(prog)s --task TASK (--job ID | --images DIR) [--push | --dry-run | --stats | ...]
+       %(prog)s                              ask step by step instead of taking flags
+       %(prog)s --tasks                      what each task is and the model it uses
+       %(prog)s --job ID --report FILE       which frames of a job still need a person
+       %(prog)s --task TASK --help           only the flags that task reads"""
+
+EPILOG = """examples:
+  %(prog)s --task seg --images ./frames --stats          a folder; nothing is sent anywhere
+  %(prog)s --task seg --job 123 --user ME --dry-run      a job; prints what WOULD be written
+  %(prog)s --task seg --job 123 --user ME --push         writes the shapes into the job
+  %(prog)s --job 123 --user ME --report job.md           read-only: what still needs a person
+
+A run needs one of --push, --clear, --stats, --dry-run, --preview, --show or --report.
+Add --task NAME to --help to see only the flags that task reads."""
+
+
+class _Unlisted(object):
+    """An argument group whose flags parse as usual and are left out of --help."""
+
+    def __init__(self, group):
+        self._group = group
+
+    def add_argument(self, *names, **kw):
+        kw["help"] = argparse.SUPPRESS
+        return self._group.add_argument(*names, **kw)
+
+    def add_mutually_exclusive_group(self, **kw):
+        return _Unlisted(self._group.add_mutually_exclusive_group(**kw))
+
+
+def help_for_task(argv, reg):
+    """The task `--help` should be limited to, or None. Pure.
+
+    `--task face --help` names a task and asks for help in one go. The flags
+    of every other task are then noise, so they are left out.
+    """
+    if "-h" not in argv and "--help" not in argv:
+        return None
+    for i, arg in enumerate(argv):
+        name = None
+        if arg == "--task" and i + 1 < len(argv):
+            name = argv[i + 1]
+        elif arg.startswith("--task="):
+            name = arg.split("=", 1)[1]
+        if name in reg:
+            return name
+    return None
+
+
+def build_parser(reg, for_task=None):
+    """The command line's parser, flags grouped in the order a user meets them.
+
+    Until 2026-11-21 the 69 flags were one flat list in the order they had
+    been written, the three that make a run do anything (--push, --dry-run,
+    --stats) came last, and the generated usage ran to 29 lines, which
+    argparse printed in front of every error. Now: what to run, where the
+    frames are, what to do with the result, the model, then one section per
+    family of tasks.
+
+    With for_task, the sections that task does not read are left out of the
+    help. Their flags still parse, so the same parser shape serves both.
+    """
+    described = ("Pre-annotate a CVAT job or a folder of images. The task you name picks "
+                 "the model.")
+    if for_task is not None:
+        described = ("Flags that --task %s reads. --help without --task lists every flag."
+                     % for_task)
+    p = argparse.ArgumentParser(usage=USAGE, description=described, epilog=EPILOG,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+
+    def section(title, tasks=None):
+        grp = p.add_argument_group(title)
+        if for_task is not None and tasks is not None and for_task not in tasks:
+            return _Unlisted(grp)
+        return grp
+
+    g = section("what to run")
+    g.add_argument("--task", choices=sorted(reg), metavar="TASK",
+                   help="what to annotate, one of: " + ", ".join(sorted(reg)))
+    g.add_argument("--tasks", action="store_true", help="list tasks and the model each uses")
+    g.add_argument("--guide", action="store_true",
+                   help="ask step by step instead of taking flags; the same as "
+                        "running with no arguments")
+
+    g = section("where the frames are")
+    src = g.add_mutually_exclusive_group()
+    src.add_argument("--job", type=int, metavar="ID",
+                     help="a CVAT job, by the number in its address")
+    src.add_argument("--images", metavar="DIR",
+                     help="a folder of .jpg, .jpeg or .png files on this computer "
+                          "instead (.pcd point clouds for lidar3d); nothing is sent "
+                          "anywhere")
+    g.add_argument("--host", default="https://cvat.edufun.ai", metavar="URL",
+                   help="the CVAT server, default %(default)s. A CVAT of your own "
+                        "is usually http://localhost:8080")
+    g.add_argument("--user", help="CVAT username for interactive login")
+    g.add_argument("--quality", default="compressed", choices=["compressed", "original"],
+                   help="which copy of a job's frames to fetch. compressed "
+                        "(default) is the frame CVAT re-encoded for its own "
+                        "canvas; original is the uploaded file, which is larger")
+    g.add_argument("--frames", type=csv_list, default="", metavar="LIST",
+                   help="only these frame numbers, for redoing a few frames "
+                        "of a job without touching the rest. Applied before "
+                        "--limit, and after --skip-annotated")
+    g.add_argument("--limit", type=int, metavar="N", help="only the first N frames")
+    g.add_argument("--skip-annotated", action="store_true",
+                   help="skip frames that already hold a shape, tag or track, "
+                        "so imported reference work and anything drawn by "
+                        "hand do not end up under a second copy")
+    g.add_argument("--cache", metavar="DIR", help="keep frames; local hosts only unless overridden")
+    g.add_argument("--allow-local-copy", action="store_true",
+                   help="permit --cache or --preview against a non-local host")
+    g.add_argument("--force-track", action="store_true",
+                   help="run a task against a job from the other COURSE track "
+                        "anyway. Nothing to do with object tracking: see "
+                        "--tracker and --task tracking for that")
+
+    g = section("what to do with the result")
+    g.add_argument("--push", action="store_true", help="write the shapes into the job")
+    g.add_argument("--dry-run", action="store_true",
+                   help="do everything except change the server: run the model, "
+                        "validate the shapes, then print what WOULD be written. "
+                        "It overrides --push and --clear rather than combining "
+                        "with them, so a dry run can never write.")
+    g.add_argument("--stats", action="store_true", help="per-class counts at the end")
+    g.add_argument("--preview", metavar="DIR",
+                   help="write one picture per frame into DIR with the shapes "
+                        "drawn and review shapes tagged, to look at before "
+                        "--push. Local CVAT and image folders only, unless "
+                        "--allow-local-copy: a remote platform's frames stay on it")
+    g.add_argument("--show", action="store_true",
+                   help="show the same pictures in a window instead, one frame "
+                        "at a time (any key: next, Esc: stop). Nothing is "
+                        "written, so it works against any host")
+    g.add_argument("--report", metavar="FILE",
+                   help="write a coverage report: every frame of the job sorted "
+                        "into empty / suspect / incomplete / ok, with a CVAT link "
+                        "and what to do. .md or .csv. Alone with --job it only "
+                        "reads the job (no model, no write); with a run it covers "
+                        "what the run added or would add")
+    g.add_argument("--clear", action="store_true",
+                   help="delete this tool's earlier shapes first: source=auto "
+                        "ones, and the ones the local ledger recorded that "
+                        "nobody has edited since. Edited, imported and "
+                        "hand-drawn shapes stay")
+    g.add_argument("--clear-frames", type=csv_list, default="", metavar="LIST",
+                   help="limit --clear to these frame numbers, so a run that "
+                        "went wrong on a few frames can be redone without "
+                        "throwing away the ones that came out right. "
+                        "Imported and hand-drawn shapes are never touched "
+                        "either way")
+    g.add_argument("--yes", action="store_true", help="skip the --clear confirmation")
+    g.add_argument("--source", choices=("manual", "auto"), default="manual",
+                   help="what CVAT records as the shapes' origin. manual "
+                        "(default) shows no tag on the canvas; auto shows "
+                        "\"(AUTO)\"")
+
+    g = section("the model")
+    g.add_argument("--model", help="override the task's default model. Read by bbox, cuboid3d, pose, "
+                        "seg, segmask, skeleton and tracking; the MediaPipe and "
+                        "TwinLiteNet tasks have one model each, and lidar3d loads "
+                        "only the checkpoint whose SHA-256 it knows")
+    g.add_argument("--trust-weights", action="store_true",
+                   help="allow loading .pt weights from a publisher not on the trusted list. "
+                        "A .pt is a pickle and loading it executes code, so check the repo first.")
+    g.add_argument("--classes", metavar="LIST",
+                   help="only emit these comma-separated class names")
+    g.add_argument("--conf", type=float, default=0.25, metavar="C",
+                   help="detector confidence threshold. Read by bbox, cuboid3d, pose, "
+                        "skeleton, tracking, and by faceskel for its head model")
+    g.add_argument("--ignore-bottom", type=float, default=0.0, metavar="FRAC",
+                   help="leave the bottom FRAC unlabelled, for the dashboard or "
+                        "bonnet. Only two tasks honour it and they differ: seg "
+                        "CLIPS each mask at the line, cuboid3d DROPS a cuboid "
+                        "lying wholly below it, because a mask can be cut and a "
+                        "rigid box cannot. Passing it to any other task prints a "
+                        "warning and does nothing. bbox flags a box on the "
+                        "recording car's bonnet without it.")
+
+    g = section("which label the shapes go to", ("pose", "face", "hand", "skeleton", "lane"))
+    g.add_argument("--point-label", metavar="NAME",
+                   help="pose, face, hand: which job label holds the points")
+    g.add_argument("--skeleton-label", default="person", metavar="NAME",
+                   help="skeleton: which job label the skeleton hangs on")
+    g.add_argument("--lane-label", metavar="NAME",
+                   help="lane: which of the 8 lane/ classes to assign")
+
+    g = section("judges: a second model checks the first", ("seg", "segmask", "bbox", "pose"))
+    g.add_argument("--ensemble", metavar="LIST",
                    help="seg, bbox, pose: comma-separated judge models. The main model "
-                        "proposes, these vote. bbox runs its registry judge (yolo11s.pt) by "
-                        "default and writes score 1.0 to a box the judge also finds, 0.4 to "
-                        "one it does not; pass --ensemble \"\" to switch that off. For seg "
+                        "proposes, these vote. bbox runs one registry judge by default "
+                        "(yolo11n.pt checks the default yolo11s.pt, and yolo11s.pt checks any "
+                        "other --model) and writes score 1.0 to a box the judge also finds, "
+                        "0.4 to one it does not; pass --ensemble \"\" to switch that off. For seg "
                         "pick DIFFERENT architectures: two Mask2Formers agree 83%% and add "
                         "nothing, whereas SegFormer vs Mask2Former agree 70%% and genuinely "
                         "disagree.")
-    p.add_argument("--corroborate-classes", type=csv_list,
+    g.add_argument("--min-agreement", type=float, default=0.0, metavar="F",
+                   help="drop a region unless this fraction of judge pixels backs it. "
+                        "Default 0 = reject nothing, only report. Measured per class, "
+                        "car sits near 0.96 but sidewalk near 0.30, both legitimately, "
+                        "so a global cut-off deletes real regions. Raise it only "
+                        "together with --classes limited to object classes.")
+    g.add_argument("--iou-match", type=float, default=0.5, metavar="F",
+                   help="bbox ensemble: IoU at which a judge box counts as the same object")
+    g.add_argument("--kp-tol", type=float, default=0.25, metavar="F",
+                   help="pose ensemble: joint displacement counted as full disagreement, as a "
+                        "fraction of the person's bounding-box diagonal. 0.25 is measured, not "
+                        "guessed: two pose models placed joints 0.038-0.058 apart on real "
+                        "people but 0.396 apart on a hand they both mistook for a person. "
+                        "Small sample (n=3), but a 7x separation.")
+
+    g = section("a detector vouches for what was found", ("seg", "segmask", "cuboid3d"))
+    g.add_argument("--corroborate-classes", type=csv_list,
                    default=DEFAULT_CORROBORATE, metavar="LIST",
                    help="seg/segmask/cuboid3d: classes a DETECTOR must vouch for. A region "
                         "it confirms gets score 1.0; one it does not gets 0.4 and "
@@ -2982,14 +4091,31 @@ def main(argv=None):
                         "7 hallucinations confirmed, 7 of 12 real ones) and on "
                         "vehicles (3 left unconfirmed, all 3 wrong). Empty string "
                         "turns it off")
-    p.add_argument("--strict-classes", type=csv_list, default="", metavar="LIST",
+    g.add_argument("--strict-classes", type=csv_list, default="", metavar="LIST",
                    help="seg/segmask/cuboid3d: DROP an unconfirmed region of these classes "
                         "instead of flagging it. Precision first, at a stated "
                         "cost: on the measured fixtures strict person removed all "
                         "7 hallucinations and 5 of 12 real people with them")
-    p.add_argument("--corroborate-model", default="yolo11s.pt", metavar="WEIGHTS",
+    g.add_argument("--corroborate-model", default="yolo11s.pt", metavar="WEIGHTS",
                    help="seg/segmask/cuboid3d: the detector that does the vouching")
-    p.add_argument("--recover-misses", action=argparse.BooleanOptionalAction,
+    g.add_argument("--corroborate-conf", type=float, default=0.05, metavar="C",
+                   help="seg/segmask/cuboid3d: detector confidence floor for vouching. Low "
+                        "on purpose: across every threshold measured the detector "
+                        "never vouched for a hallucination, and dropping from 0.25 "
+                        "to 0.05 raised real people confirmed from 3 to 7 of 12")
+
+    g = section("outlines", ("seg", "segmask", "drivable", "lane"))
+    g.add_argument("--min-area", type=float, default=200.0, metavar="PX",
+                   help="seg, segmask, drivable: drop a region smaller than this "
+                        "many pixels")
+    g.add_argument("--epsilon", type=float, default=DEFAULT_EPSILON, metavar="FRAC",
+                   help="seg, segmask, lane: outline simplification as a fraction of the "
+                        "outline's length. Default 0.0007: measured a third less "
+                        "export error than 0.0015 for 38%% more vertices; raise it "
+                        "for lighter polygons. drivable has --area-epsilon")
+
+    g = section("seg and segmask: people the segmenter left out", ("seg", "segmask"))
+    g.add_argument("--recover-misses", action=argparse.BooleanOptionalAction,
                    default=True,
                    help="seg/segmask: add a person the detector sees but the "
                         "segmenter left out, when a SECOND segmenter outlines "
@@ -2997,99 +4123,60 @@ def main(argv=None):
                         "has the person, it is reported for drawing by hand "
                         "rather than invented as a box. Recoveries get score "
                         "0.4. --no-recover-misses skips the second model")
-    p.add_argument("--recover-model",
+    g.add_argument("--recover-model",
                    default="nvidia/segformer-b5-finetuned-cityscapes-1024-1024",
                    metavar="MODEL", help="seg/segmask: the second segmenter")
-    p.add_argument("--recover-conf", type=float, default=0.25, metavar="C",
+    g.add_argument("--recover-conf", type=float, default=0.25, metavar="C",
                    help="seg/segmask: detector confidence floor for ADDING a "
                         "person. Higher than --corroborate-conf on purpose: a "
                         "wrong addition is a new error, a wrong vouch is not")
-    p.add_argument("--recover-min-share", type=float, default=0.30, metavar="F",
+    g.add_argument("--recover-min-share", type=float, default=0.30, metavar="F",
                    help="seg/segmask: share of the detector box the second "
                         "segmenter must call person before it is recovered")
-    p.add_argument("--corroborate-conf", type=float, default=0.05, metavar="C",
-                   help="seg/segmask/cuboid3d: detector confidence floor for vouching. Low "
-                        "on purpose: across every threshold measured the detector "
-                        "never vouched for a hallucination, and dropping from 0.25 "
-                        "to 0.05 raised real people confirmed from 3 to 7 of 12")
-    p.add_argument("--min-agreement", type=float, default=0.0, metavar="F",
-                   help="drop a region unless this fraction of judge pixels backs it. "
-                        "Default 0 = reject nothing, only report. Measured per class, "
-                        "car sits near 0.96 but sidewalk near 0.30, both legitimately, "
-                        "so a global cut-off deletes real regions. Raise it only "
-                        "together with --classes limited to object classes.")
-    p.add_argument("--point-label", help="keypoint tasks: which job label holds the points")
-    p.add_argument("--max-subjects", type=int, default=10,
-                   help="face/hand: how many subjects to look for per frame")
-    p.add_argument("--hand-conf", type=float, default=DEFAULT_HAND_CONF, metavar="C",
-                   help="hand: a second pass at this detection and presence "
-                        "confidence adds hands MediaPipe's default 0.5 misses, "
-                        "each scored 0.4 for review; hands the default finds "
-                        "are unchanged. Measured: 4 of 5 visible hands on the "
-                        "fixtures instead of 2. 0.5 or more turns the pass off")
-    p.add_argument("--conf", type=float, default=0.25, help="detector confidence threshold")
-    p.add_argument("--hfov", type=float, default=81.0, metavar="DEG",
-                   help="cuboid: assumed horizontal field of view, used to build the P2 "
-                        "intrinsics the model requires as an input. CVAT frames carry no "
-                        "calibration, so this is a GUESS. 81 matches KITTI (f=721.5 at "
-                        "width 1242). Metric depth scales with it directly; the projected "
-                        "cuboid is far less sensitive, which is why this task emits corners.")
-    p.add_argument("--kp-tol", type=float, default=0.25, metavar="F",
-                   help="pose ensemble: joint displacement counted as full disagreement, as a "
-                        "fraction of the person's bounding-box diagonal. 0.25 is measured, not "
-                        "guessed: two pose models placed joints 0.038-0.058 apart on real "
-                        "people but 0.396 apart on a hand they both mistook for a person. "
-                        "Small sample (n=3), but a 7x separation.")
-    p.add_argument("--iou-match", type=float, default=0.5, metavar="F",
-                   help="bbox ensemble: IoU at which a judge box counts as the same object")
-    p.add_argument("--min-area", type=float, default=200.0, help="seg only: drop small blobs")
-    p.add_argument("--epsilon", type=float, default=DEFAULT_EPSILON,
-                   help="seg: polygon simplification as a fraction of the "
-                        "outline's length. Default 0.0007: measured a third less "
-                        "export error than 0.0015 for 38%% more vertices; raise it "
-                        "for lighter polygons. drivable has --area-epsilon")
-    p.add_argument("--area-blur", type=float, default=DEFAULT_AREA_BLUR, metavar="SIGMA",
-                   help="drivable: round each area's blocky edge (sigma in px at "
-                        "the model's 640 px width). 0 keeps the raw blocks. See "
-                        "DEFAULT_AREA_BLUR for the measurement")
-    p.add_argument("--area-epsilon", type=float, default=DEFAULT_AREA_EPSILON,
-                   metavar="FRAC",
-                   help="drivable: polygon simplification as a fraction of the "
-                        "outline's length; areas are large and smooth, so this "
-                        "sits above --epsilon")
-    p.add_argument("--ignore-bottom", type=float, default=0.0, metavar="FRAC",
-                   help="leave the bottom FRAC unlabelled, for the dashboard or "
-                        "bonnet. Only two tasks honour it and they differ: seg "
-                        "CLIPS each mask at the line, cuboid3d DROPS a cuboid "
-                        "lying wholly below it, because a mask can be cut and a "
-                        "rigid box cannot. Passing it to any other task prints a "
-                        "warning and does nothing.")
-    p.add_argument("--limit", type=int, help="only the first N frames")
-    p.add_argument("--frames", type=csv_list, default="", metavar="LIST",
-                   help="only these frame numbers, for redoing a few frames "
-                        "of a job without touching the rest. Applied before "
-                        "--limit, and after --skip-annotated")
-    p.add_argument("--cache", metavar="DIR", help="keep frames; local hosts only unless overridden")
-    p.add_argument("--quality", default="compressed", choices=["compressed", "original"])
-    p.add_argument("--lane-label", help="lane: which of the 8 lane/ classes to assign")
-    p.add_argument("--min-lane-pixels", type=int, default=120,
-                   help="lane: ignore blobs smaller than this many pixels")
-    p.add_argument("--lane-step", type=int, default=12,
-                   help="lane: sample the centre line every N pixels")
-    p.add_argument("--force-track", action="store_true",
-                   help="run a task against a job from the other COURSE track "
-                        "anyway. Nothing to do with object tracking: see "
-                        "--tracker and --task tracking for that")
-    p.add_argument("--tracker", default="bytetrack.yaml",
-                   metavar="YAML",
-                   help="tracking: which ultralytics tracker to associate "
-                        "identities with. bytetrack.yaml is motion only and "
-                        "fast; botsort.yaml adds appearance re-identification, "
-                        "which holds an identity better through an occlusion "
-                        "and runs slower")
-    p.add_argument("--skeleton-label", default="person", metavar="NAME",
-                   help="skeleton: which job label the skeleton hangs on")
-    p.add_argument("--hidden", choices=["outside", "occluded"],
+
+    g = section("seg and segmask: classes the detector corrects", ("seg", "segmask"))
+    g.add_argument("--repair-classes", action=argparse.BooleanOptionalAction,
+                   default=True,
+                   help="seg/segmask: let the detector correct two classes the "
+                        "segmenter gets wrong on streets full of scooters. A person "
+                        "region that fits a detector person on a two-wheeler is "
+                        "written as rider, and a bicycle or motorcycle region that "
+                        "only the other kind of detector box covers is written as "
+                        "that kind. Measured on 70 photos: 42 of 44 wrong "
+                        "two-wheelers put right and 2 pedal cyclos made wrong; of 99 "
+                        "riders called person, 35 written rider with no pedestrian "
+                        "among them and 38 more flagged along with 7 pedestrians. "
+                        "Every two-wheeler change and every rider on thin evidence "
+                        "is scored 0.4 for review. --no-repair-classes writes the "
+                        "segmenter's classes as they come")
+
+    g = section("bbox", ("bbox",))
+    g.add_argument("--riders", action=argparse.BooleanOptionalAction, default=True,
+                   help="bbox: call a person on a bicycle or motorcycle a rider, when the "
+                        "job has that label and the detector has no rider class of its "
+                        "own. A call on thin evidence is scored 0.4 for review. Measured "
+                        "on 156 riders: 70 confirmed with no pedestrian among them, 49 "
+                        "more flagged along with 5 pedestrians. --no-riders leaves "
+                        "everyone a pedestrian, as it was before 2026-11-21")
+
+    g = section("joints the pose model saw", ("pose", "skeleton", "faceskel"))
+    g.add_argument("--kp-conf", type=float, default=0.5, metavar="C",
+                   help="skeleton, pose: a joint scoring below this counts as "
+                        "not seen. skeleton marks it outside and keeps its "
+                        "place, because the elements are positional; pose "
+                        "leaves it out of the points list, because a points "
+                        "shape cannot say a point is hidden. 0 keeps every "
+                        "joint. faceskel --head-crop uses the same floor for "
+                        "the head joints it trusts")
+    g.add_argument("--min-joints", type=int, default=DEFAULT_MIN_JOINTS, metavar="N",
+                   help="skeleton, pose: discard a figure with fewer than N "
+                        "joints seen. Measured: figures with 0-2 were slivers "
+                        "at the frame edge, a pair of arms or a raised fist; "
+                        "figures with 3-4 were real people seen in part, which "
+                        "5 used to drop")
+
+    g = section("skeleton", ("skeleton",))
+    g.add_argument("--hidden", choices=["outside", "occluded"],
                    default="outside",
                    help="skeleton: how to record a joint the model could not "
                         "see. outside exports as COCO v=0, not labelled. "
@@ -3098,123 +4185,153 @@ def main(argv=None):
                         "course guideline asks for when a joint is hidden but "
                         "can still be placed. Under either one a point the "
                         "model put outside the picture is recorded outside")
-    p.add_argument("--sides", choices=["image", "model"], default="image",
+    g.add_argument("--sides", choices=["image", "model"], default="image",
                    help="skeleton: image (default) puts each R joint on the "
                         "picture's right and each L joint on its left, as the "
                         "course guideline requires for every pose; model keeps "
                         "the pose model's anatomical left and right")
-    p.add_argument("--point-map", metavar="FILE",
+
+    g = section("face, faceskel and hand", ("face", "faceskel", "hand"))
+    g.add_argument("--max-subjects", type=int, default=10, metavar="N",
+                   help="face, faceskel, hand: how many subjects to look for per frame")
+    g.add_argument("--hand-conf", type=float, default=DEFAULT_HAND_CONF, metavar="C",
+                   help="hand: a second pass at this detection and presence "
+                        "confidence adds hands MediaPipe's default 0.5 misses, "
+                        "each scored 0.4 for review; hands the default finds "
+                        "are unchanged. Measured: 4 of 5 visible hands on the "
+                        "fixtures instead of 2. 0.5 or more turns the pass off")
+
+    g = section("faceskel", ("faceskel",))
+    g.add_argument("--point-map", metavar="FILE",
                    help="faceskel: a JSON {label: {point: landmark index}} "
                         "table, replacing the measured default in FACE50")
-    p.add_argument("--face-conf", type=float, default=DEFAULT_FACE_CONF,
+    g.add_argument("--face-conf", type=float, default=DEFAULT_FACE_CONF,
                    metavar="C",
                    help="faceskel: mediapipe's detection and presence floor. "
                         "See DEFAULT_FACE_CONF for the measurement")
-    p.add_argument("--face-upscale", type=int, default=1, metavar="N",
+    g.add_argument("--face-upscale", type=int, default=1, metavar="N",
                    help="faceskel: detect on a copy N times larger. Measured "
                         "on the same frames, 2x found no extra face at any "
                         "floor, so this is here to try, not to rely on")
-    p.add_argument("--head-crop", action="store_true",
+    g.add_argument("--head-crop", action="store_true",
                    help="faceskel: where no face is found in the whole frame, "
                         "look again inside a crop around each head a POSE "
                         "model locates. Off by default because it can only "
                         "add faces, and an added face is the one most worth "
                         "reviewing; the run names the frames it came from")
-    p.add_argument("--crop-turns", default="20,40", metavar="LIST",
+    g.add_argument("--crop-turns", default="20,40", metavar="LIST",
                    help="faceskel: angles (both ways) to turn a head crop when "
                         "it finds no face upright, whatever tilt the pose model "
                         "saw. \"\" turns only by the pose model's tilt, as before")
-    p.add_argument("--no-refit", dest="refit", action="store_false",
+    g.add_argument("--no-refit", dest="refit", action="store_false",
                    help="faceskel: keep the first fit of a face even when it "
                         "breaks a guideline rule. By default a 2x copy and the "
                         "head crops are tried, and the same face with fewer "
                         "rules broken is used instead")
-    p.add_argument("--no-rescue-check", dest="rescue_check", action="store_false",
+    g.add_argument("--no-rescue-check", dest="rescue_check", action="store_false",
                    help="faceskel: keep head-crop faces that break a guideline "
                         "rule. By default they are dropped, because on job "
                         "1819 3 of 7 head-crop faces were badly wrong")
-    p.add_argument("--head-model", default="yolo11n-pose.pt", metavar="WEIGHTS",
+    g.add_argument("--head-model", default="yolo11n-pose.pt", metavar="WEIGHTS",
                    help="faceskel: the pose model that locates a head for "
                         "--head-crop. Only its nose, eye and ear joints are "
                         "used, and none of its output reaches the shapes")
-    p.add_argument("--head-margin", type=float, default=2.2, metavar="F",
+    g.add_argument("--head-margin", type=float, default=2.2, metavar="F",
                    help="faceskel: head crop side as a multiple of the spread "
                         "of those joints, which is about the width of a face")
-    p.add_argument("--skip-annotated", action="store_true",
-                   help="skip frames that already hold a shape, tag or track, "
-                        "so imported reference work and anything drawn by "
-                        "hand do not end up under a second copy")
-    p.add_argument("--kp-conf", type=float, default=0.5, metavar="C",
-                   help="skeleton, pose: a joint scoring below this counts as "
-                        "not seen. skeleton marks it outside and keeps its "
-                        "place, because the elements are positional; pose "
-                        "leaves it out of the points list, because a points "
-                        "shape cannot say a point is hidden. 0 keeps every "
-                        "joint")
-    p.add_argument("--min-joints", type=int, default=DEFAULT_MIN_JOINTS, metavar="N",
-                   help="skeleton, pose: discard a figure with fewer than N "
-                        "joints seen. Measured: figures with 0-2 were slivers "
-                        "at the frame edge, a pair of arms or a raised fist; "
-                        "figures with 3-4 were real people seen in part, which "
-                        "5 used to drop")
-    p.add_argument("--track-gate", type=float, default=90.0, metavar="PX",
+
+    g = section("lane", ("lane",))
+    g.add_argument("--min-lane-pixels", type=int, default=120, metavar="N",
+                   help="lane: ignore blobs smaller than this many pixels")
+    g.add_argument("--lane-step", type=int, default=12, metavar="N",
+                   help="lane: sample the centre line every N pixels")
+
+    g = section("drivable", ("drivable",))
+    g.add_argument("--area-blur", type=float, default=DEFAULT_AREA_BLUR, metavar="SIGMA",
+                   help="drivable: round each area's blocky edge (sigma in px at "
+                        "the model's 640 px width). 0 keeps the raw blocks. See "
+                        "DEFAULT_AREA_BLUR for the measurement")
+    g.add_argument("--area-epsilon", type=float, default=DEFAULT_AREA_EPSILON,
+                   metavar="FRAC",
+                   help="drivable: polygon simplification as a fraction of the "
+                        "outline's length; areas are large and smooth, so this "
+                        "sits above --epsilon")
+
+    g = section("cuboid3d", ("cuboid3d",))
+    g.add_argument("--hfov", type=float, default=81.0, metavar="DEG",
+                   help="cuboid: assumed horizontal field of view, used to build the P2 "
+                        "intrinsics the model requires as an input. CVAT frames carry no "
+                        "calibration, so this is a GUESS. 81 matches KITTI (f=721.5 at "
+                        "width 1242). Metric depth scales with it directly; the projected "
+                        "cuboid is far less sensitive, which is why this task emits corners.")
+
+    g = section("tracking", ("tracking",))
+    g.add_argument("--tracker", default="bytetrack.yaml",
+                   metavar="YAML",
+                   help="tracking: which ultralytics tracker to associate "
+                        "identities with. bytetrack.yaml is motion only and "
+                        "fast; botsort.yaml adds appearance re-identification, "
+                        "which holds an identity better through an occlusion "
+                        "and runs slower")
+    g.add_argument("--track-gate", type=float, default=90.0, metavar="PX",
                    help="tracking: after a detection gap, an object that "
                         "reappears further than this (or 0.55x its height, "
                         "whichever is larger) is treated as a different "
                         "object and the track is cut. Measured on the Day 5 "
                         "MOT lab: a gate that grew with the miss count "
                         "bridged an 810 px teleport between two people")
-    p.add_argument("--min-track-frames", type=int, default=3, metavar="N",
+    g.add_argument("--min-track-frames", type=int, default=3, metavar="N",
                    help="tracking: discard an identity seen on fewer than N "
                         "frames. A one or two frame track is usually a false "
                         "positive the tracker never confirmed, and costs an "
                         "annotator more to delete than it saves")
-    p.add_argument("--trust-weights", action="store_true",
-                   help="allow loading .pt weights from a publisher not on the trusted list. "
-                        "A .pt is a pickle and loading it executes code, so check the repo first.")
-    p.add_argument("--allow-local-copy", action="store_true",
-                   help="permit --cache or --preview against a non-local host")
-    p.add_argument("--preview", metavar="DIR",
-                   help="write one picture per frame into DIR with the shapes "
-                        "drawn and review shapes tagged, to look at before "
-                        "--push. Local CVAT and image folders only, unless "
-                        "--allow-local-copy: a remote platform's frames stay on it")
-    p.add_argument("--show", action="store_true",
-                   help="show the same pictures in a window instead, one frame "
-                        "at a time (any key: next, Esc: stop). Nothing is "
-                        "written, so it works against any host")
-    p.add_argument("--guide", action="store_true",
-                   help="ask step by step instead of taking flags; the same as "
-                        "running with no arguments")
-    p.add_argument("--clear", action="store_true",
-                   help="delete this tool's earlier shapes first: source=auto "
-                        "ones, and the ones the local ledger recorded that "
-                        "nobody has edited since. Edited, imported and "
-                        "hand-drawn shapes stay")
-    p.add_argument("--report", metavar="FILE",
-                   help="write a coverage report: every frame of the job sorted "
-                        "into empty / suspect / incomplete / ok, with a CVAT link "
-                        "and what to do. .md or .csv. Alone with --job it only "
-                        "reads the job (no model, no write); with a run it covers "
-                        "what the run added or would add")
-    p.add_argument("--source", choices=("manual", "auto"), default="manual",
-                   help="what CVAT records as the shapes' origin. manual "
-                        "(default) shows no tag on the canvas; auto shows "
-                        "\"(AUTO)\"")
-    p.add_argument("--clear-frames", type=csv_list, default="", metavar="LIST",
-                   help="limit --clear to these frame numbers, so a run that "
-                        "went wrong on a few frames can be redone without "
-                        "throwing away the ones that came out right. "
-                        "Imported and hand-drawn shapes are never touched "
-                        "either way")
-    p.add_argument("--yes", action="store_true", help="skip the --clear confirmation")
-    p.add_argument("--push", action="store_true", help="write the shapes into the job")
-    p.add_argument("--dry-run", action="store_true",
-                   help="do everything except change the server: run the model, "
-                        "validate the shapes, then print what WOULD be written. "
-                        "It overrides --push and --clear rather than combining "
-                        "with them, so a dry run can never write.")
-    p.add_argument("--stats", action="store_true", help="per-class counts at the end")
+
+    g = section("lidar3d", ("lidar3d",))
+    g.add_argument("--lidar-min-score", type=_min_score_arg, default=None,
+                   metavar="LIST",
+                   help="lidar3d: the best box score a track needs to be written, "
+                        "per group, as GROUP=SCORE pairs; the groups not named keep "
+                        "their default, and off leaves a group out. Default "
+                        "vehicle=0.5,barrier=0.45,pedestrian=0.55,two_wheels=off, "
+                        "measured on job 2801 by judging 94 tracks by eye "
+                        "(track3d.MIN_SCORE says what was found)")
+    g.add_argument("--lidar-min-boxes", type=int, default=track3d.MIN_BOXES,
+                   metavar="N",
+                   help="lidar3d: a vehicle track needs N boxes unless it starts on "
+                        "its sequence's first frame or ends on its last. Measured: "
+                        "the mid-sequence 2-box vehicle tracks held no real vehicle")
+    g.add_argument("--lidar-judge", action=argparse.BooleanOptionalAction, default=True,
+                   help="lidar3d: a second LiDAR model (PointPillars) must also see a "
+                        "vehicle or barrier track before it is written. Measured on job "
+                        "2801: it dropped 5 of 111 tracks, 4 of them wrong and 1 a real "
+                        "barrier seen on one frame (track3d.CONFIRM). --no-lidar-judge "
+                        "writes without it")
+    g.add_argument("--lidar-review", action="store_true",
+                   help="lidar3d: Claude looks at each track's camera picture; a track it "
+                        "calls not real is not written, one it calls another class takes "
+                        "that class. Sends one crop per track to Anthropic's API and costs "
+                        "about $0.01 a track; the key comes from ANTHROPIC_API_KEY or a "
+                        "prompt. Measured on job 2801 against 92 tracks judged by eye: 47 of "
+                        "48 real ones called real, 23 of 30 wrong ones not real (camreview.py)")
+    return p
+
+
+def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    ck.safe_console()
+    # No arguments used to be an error ("--task is required"). It now starts
+    # the guided mode, which asks the questions and then runs this same
+    # function with the flags it built, so it cannot drift from the CLI.
+    if not argv:
+        import guide
+        return guide.run(main)
+    reg = load_registry()
+    p = build_parser(reg)
+    limited = help_for_task(argv, reg)
+    if limited:
+        build_parser(reg, for_task=limited).print_help()
+        return 0
     a = p.parse_args(argv)
 
     if a.guide:
@@ -3236,6 +4353,9 @@ def main(argv=None):
     if refusal:
         raise SystemExit(refusal)
     resolve_options(a, spec)
+    idle = idle_trust_note(a, spec)
+    if idle:
+        print(idle, file=sys.stderr)
     if a.task == "faceskel":
         a.point_table = load_point_map(a.point_map) if a.point_map else FACE50
 
@@ -3260,7 +4380,8 @@ def main(argv=None):
         # CVAT accepts 2D coordinates on a 3D job without complaint and reads
         # them as metres.
         dim = ck.job_dimension(a.host, token, a.job)
-        why = ck.dimension_verdict(dim, a.task, spec["shape"])
+        why = ck.dimension_verdict(dim, a.task, spec["shape"],
+                                   spec.get("dimension", "2d"))
         if why:
             raise SystemExit("refusing to write to job %d: %s The server "
                              "would accept it silently, so this run stops "
@@ -3292,7 +4413,11 @@ def main(argv=None):
                   file=sys.stderr)
             if not a.push:
                 return 0
-        frames = ck.fetch_frames(a.host, token, a.job, a.quality, a.cache)
+        if spec.get("dimension") == "3d":
+            # Point clouds come as uploaded, whatever --quality says.
+            frames = ck.fetch_clouds(a.host, token, a.job, a.cache)
+        else:
+            frames = ck.fetch_frames(a.host, token, a.job, a.quality, a.cache)
         # Kept whole for the push, which turns frame indexes into this job's
         # CVAT frame numbers however the list is narrowed below.
         job_frames = frames
@@ -3334,8 +4459,21 @@ def main(argv=None):
                      sum(len(v) for v in a.face_ids.values())),
                   file=sys.stderr)
     else:
-        frames = ck.local_frames(a.images)
+        try:
+            if spec.get("dimension") == "3d":
+                frames = ck.local_clouds(a.images)
+            else:
+                frames = ck.local_frames(a.images)
+        except ck.BadInput as e:
+            raise SystemExit(str(e))
         label_map = {n: i for i, n in enumerate(CITYSCAPES19 + BDD_DET + BDD_AREA + BDD_LANE)}
+        if spec.get("dimension") == "3d":
+            label_map = {n: 70000 + i for i, n in enumerate(LIDAR_LABELS)}
+        if a.task in POINT_TASK_LABEL:
+            # No job, so the task's own label, or the one --point-label
+            # names, stands in. Its id is a placeholder like every other
+            # offline id.
+            label_map.setdefault(a.point_label or POINT_TASK_LABEL[a.task], 80000)
         if a.task == "faceskel":
             # Offline there is no job to read labels from, so the point
             # table's own label names stand in. The ids are positional and
@@ -3343,6 +4481,11 @@ def main(argv=None):
             # other task's offline label_map.
             label_map.update({lab: 90000 + i
                               for i, lab in enumerate(sorted(a.point_table))})
+    # The whole job's frame count, before --frames and --limit narrow the list.
+    # A 3D track ends with an outside shape on the frame after its last unless
+    # that is the JOB's last frame, so this is the count its terminator rule
+    # needs: a --limit run that stops mid-job must still close its tracks.
+    a.total_frames = len(job_frames) if a.job else len(frames)
     if a.frames:
         frames = frames_wanted(frames, [int(x) for x in a.frames])
         print("--frames: %d frame(s) selected" % len(frames), file=sys.stderr)
@@ -3363,6 +4506,10 @@ def main(argv=None):
     # the task definition rather than in an if-statement that has to be found.
     kind = spec.get("kind", "shapes")
     noun = "track" if kind == "tracks" else "shape"
+    # Which frame count a track's terminator is checked against. The 2D
+    # tracking task closes its tracks against the frames it ran on and is
+    # left as it was; a 3D task closes them against the whole job.
+    track_frames = a.total_frames if spec.get("dimension") == "3d" else len(frames)
     print("\n%d %ss over %d frames in %.1fs (%.2fs/frame)"
           % (len(shapes), noun, len(frames), dt, dt / max(len(frames), 1)),
           file=sys.stderr)
@@ -3380,10 +4527,10 @@ def main(argv=None):
         print("DRY RUN: nothing was sent to the server.", file=sys.stderr)
         try:
             if kind == "tracks":
-                # len(frames) is passed so the terminator rule is checked:
+                # A frame count is passed so the terminator rule is checked:
                 # without it a track that ends early is accepted here and
                 # then held open by CVAT to the end of the task.
-                ck.validate_tracks(shapes, len(frames))
+                ck.validate_tracks(shapes, track_frames)
             else:
                 ck.validate_shapes(shapes)
             print("  %d %s(s) pass validation" % (len(shapes), noun),
@@ -3399,7 +4546,7 @@ def main(argv=None):
     elif a.push and a.job:
         if kind == "tracks":
             n = ck.push_tracks(a.host, token, a.job,
-                               ck.with_source(shapes, a.source), len(frames),
+                               ck.with_source(shapes, a.source), track_frames,
                                frames=job_frames)
         else:
             n = ck.push_shapes(a.host, token, a.job, shapes, frames=job_frames,
@@ -3407,7 +4554,11 @@ def main(argv=None):
                                ledger=ck.ledger_path(a.host, a.job),
                                origins=a.face_origins)   # keyed by CVAT frame number
         print("pushed %d %ss into job %d" % (n, noun, a.job), file=sys.stderr)
-        print("server says: %s" % ck.verify_push(a.host, token, a.job), file=sys.stderr)
+        # verify_push counts loose shapes, which reads as an empty job after a
+        # push of tracks; verify_tracks reads the tracks back (its docstring).
+        said = (ck.verify_tracks(a.host, token, a.job) if kind == "tracks"
+                else ck.verify_push(a.host, token, a.job))
+        print("server says: %s" % said, file=sys.stderr)
     elif a.push:
         print("--push needs --job", file=sys.stderr)
     if a.report:

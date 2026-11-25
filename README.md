@@ -41,8 +41,8 @@ The checks come from the two course guidelines and live in `framecheck.py`:
   mattrai is on the image's left, each brow sits above its eye, nose 10 to 13 runs down,
   the nose is above the lip, mouth corners 30/36 are at the ends, the inner lip is inside
   the outer lip, and the eye contours don't cross themselves.
-- **Body:** each R joint is on the image's right of its L twin, and no two visible joints
-  share a spot.
+- **Body:** there's one body skeleton only (the driver's), each R joint is on the image's
+  right of its L twin, and no two visible joints share a spot.
 
 "ok" means no rule fired. It does not mean the labels are right.
 
@@ -166,6 +166,93 @@ shapes drawn and review shapes tagged, and is refused against a remote host unle
 `--allow-local-copy`. `--show` puts the same pictures in a window (any key for the next frame,
 Esc to stop) and writes nothing.
 
+## A folder of images: what is read and what is skipped
+
+`--images DIR` (and `--folder` in the Day 11 demo) takes `.jpg`, `.jpeg` and `.png` files in
+name order, capital-letter extensions included. Every file is decoded once before any model
+loads, so a bad file shows up at the start of a run and not partway through it.
+
+| The folder holds | Before 2026-11-21 | Now |
+|---|---|---|
+| a file that is not an image, is empty, or was cut short | the whole run died in a PIL traceback | the file is skipped and named on stderr; the other frames run, numbered without a gap |
+| no images, or none that can be read | `0 shape(s) pass validation`, exit 0 | one line saying so, exit 1 |
+| a folder that does not exist | a `FileNotFoundError` traceback | one line saying so, exit 1 |
+| a phone photo stored sideways or upside down (EXIF orientation 6, 8, 3) | read as stored: 2, 0 and 1 boxes | read upright: 14, 14 and 14 |
+| a 16-bit PNG | clipped to white on conversion: 0 boxes | rescaled to its own white: 11, the same as its 8-bit copy |
+
+The box counts are `yolo11n`, the default detector that day, on one 640 px street photo that
+gives 14 boxes when stored
+plainly. They show the photo is now seen the right way up. They are not a detection rate.
+
+The check costs 0.4 to 0.6 s for the 73 fixture images (four files at a time), against 1.3 to
+1.6 s one at a time. It also means a frame's width and height are the size of the pixels the
+model gets, because both come from the same function.
+
+Two limits. Reading a photo upright agrees with what CVAT records: its server swaps width and
+height for EXIF orientations 5 to 8 (`image_size_within_orientation` in
+`cvat/apps/engine/media_extractors.py`, develop branch, read 2026-11-21). That was read in the
+source and has not been tried against a running CVAT with a rotated upload. And frames fetched
+from a job do not pass through this loader. With the default `--quality compressed` the server
+has already turned them upright; `--quality original` on a job of rotated photos is untested.
+
+The Day 11 demo prints photo names to stdout. Piped or redirected, stdout is cp1252 on this
+machine and cannot print a Vietnamese name, so the run did all its work and then died while
+printing the result. Both command lines now escape such characters. `annotate.py` was never
+affected, because it prints frame names to stderr.
+
+## A bare command runs
+
+`python annotate.py --task <task> --images <folder> --stats` now works for 11 of the 12 tasks
+with nothing else typed. The twelfth, `lane`, stops and asks for `--lane-label`, because the
+model cannot tell lane classes apart and you have to choose the one every line gets. On
+2026-11-21 only 8 ran:
+
+| Command | Before | Now |
+|---|---|---|
+| `--task bbox` | refused, exit 2: the default weights needed `--trust-weights` | runs. Since 2026-11-22 it is `yolo11s.pt` judged by `yolo11n.pt`: 52 boxes on the 3 fixture images, 16 of them left for review. For one day it was the other way round, 40 boxes and 4 |
+| `--task face` or `--task hand` on a folder | loaded the model, then exit 1 with "this job has no label called 'face'" | runs; the task's own label stands in, like every other label on a folder run |
+
+Against a real job a wrong `--point-label` is still an error. For face and hand it is now
+reported before the model loads.
+
+**MediaPipe's own log is filtered.** A hand run printed 38 lines on stderr and 24 of them were
+MediaPipe and LiteRT talking to themselves ("Logging before InitGoogle()", "Created TensorFlow
+Lite XNNPACK delegate"). A face run printed 5 such lines in 18. They come from C++, and no
+environment variable removes them: `GLOG_minloglevel`, `TF_CPP_MIN_LOG_LEVEL` and
+`ABSL_MIN_LOG_LEVEL` each left all 24. The tool now holds stderr back while such a model is
+created, on its first call and when it is released, drops the lines of a few known shapes and
+prints every other line, errors included, as it came. Both runs now show none. If the code
+inside that stretch fails, nothing is dropped. `ANNOTATE_NATIVE_LOG=1` turns the filter off
+and the 24 lines come back. Use it if a model ever dies without a message, because a hard
+crash inside the filtered stretch takes the held-back lines with it.
+
+**What was dropped for want of a label is counted.** COCO weights know some seventy classes a
+road job has no label for, and every run used to list them all before the first frame. A run
+now reports only what it threw away, in the form
+`2 detection(s) of a class with no label here were dropped: bench 2`, and says nothing when
+that is nothing.
+
+## The help, by section and by task
+
+`python annotate.py --help` lists the 71 flags in 19 titled sections, in the order a run needs
+them: what to run, where the frames are, what to do with the result, the model, then the
+sections that belong to particular tasks. Until 2026-11-21 it was one flat list of 69 in the
+order the flags had been written, with `--push`, `--dry-run` and `--stats` at the very end and
+two flags (`--host`, `--quality`) with no help at all.
+
+`python annotate.py --task face --help` shows only what that task reads: 34 flags for face,
+and between 32 (tracking) and 44 (seg and segmask) for the others. The sections follow the code, not the
+help strings. A test reads which options each task's adapter uses and fails if a task's help
+hides one of them. Writing that test found three help strings that named the wrong tasks:
+`--min-area` is also read by drivable, `--epsilon` by lane and `--kp-conf` by faceskel.
+
+The usage block is 5 lines where argparse used to generate 29. Argparse prints it in front of
+every error, so a mistyped command now answers in 6 lines where it took 30.
+
+Moving 69 declarations is the kind of edit that changes a default by accident. Every flag's
+name, default, type and choices were recorded before the move and compared after it. All 69
+defaults are identical; only help text and the names shown for values changed.
+
 ## Why one tool instead of eight
 
 `cvatkit.py` holds the parts that were expensive to get right and should exist once.
@@ -194,8 +281,8 @@ Run `--tasks` for the live table. Status means:
 
 | task | model | how far it is verified |
 |---|---|---|
-| `seg` | mask2former-large-cityscapes-panoptic | pushed to job 1020 and read back from the server |
-| `bbox` | dronefreak/bdd100k-yolo11m | adapter verified with trusted COCO weights; the default model is refused until `--trust-weights` |
+| `seg` | mask2former-large-cityscapes-panoptic | pushed to job 1020 and read back from the server; riders and scooters take their class from the detector, measured on 70 photos |
+| `bbox` | yolo11s (COCO), judged by yolo11n | 52 boxes over 3 images, 16 of them left for review, 15 of those right when looked at; the BDD100K-trained `dronefreak/bdd100k-yolo11m` is an opt-in that takes `--model` and `--trust-weights` |
 | `pose` | yolo11x-pose (COCO 17) | offline, rendered overlay, zero on a negative control; joints the model could not see are left out |
 | `face` | mediapipe face_landmarker | 478 landmarks on eyes/brows/nose/mouth/jaw, zero on a negative control |
 | `hand` | mediapipe hand_landmarker | 21 landmarks on fingertips/knuckles/wrist, zero on a negative control; 4 of 5 visible hands, 2 of them flagged for review |
@@ -206,19 +293,27 @@ Run `--tasks` for the live table. Status means:
 | `skeleton` | yolo11x-pose.pt | **pushed to a local CVAT and seen rendered**; 2 figures over 4 images, 71% of joints visible, 0 on a negative control |
 | `segmask` | same model as `seg` | **pushed to a local CVAT and decoded back by CVAT's own code**; 86 masks over 3 images, 15 classes |
 | `faceskel` | mediapipe face_landmarker | the week-2 face job's 7 region skeletons, 50 numbered points; the landmark behind each point measured against that job's own reference shapes, 6.9 px mean; 14 skeletons over 4 images, 0 on a negative control |
+| `lidar3d` | CenterPoint pillar 0.2 (nuScenes), checked by PointPillars FPN (nuScenes); both rebuilt in plain PyTorch | **3D point-cloud jobs**; 106 tracks over job 2801's 40 frames (111 before the second model), 94 tracks judged by eye on the LiDAR and the six cameras (see "lidar3d" below); the 111-track version was **pushed to job 2801 and read back**: 111 tracks, 914 tracked shapes |
 
-Nine tasks produce **shapes**; `tracking` produces **tracks**, which are a different array of
-the same payload. The offline regression is
-`seg 162 | drivable 3 | lane 8 | bbox 40 | face 2 | hand 4 | pose 2 | cuboid3d 4 | tracking 10 |
-skeleton 2 | segmask 87 | faceskel 14`.
+Nine tasks produce **shapes**; `tracking` and `lidar3d` produce **tracks**, which are a different
+array of the same payload. The offline regression is
+`seg 162 | drivable 3 | lane 8 | bbox 52 | face 2 | hand 4 | pose 2 | cuboid3d 4 | tracking 10 |
+skeleton 2 | segmask 87 | faceskel 14 | lidar3d 106`.
 A change in any of those numbers is something to investigate, not something to write down as
-the new expectation.
+the new expectation. `bbox` was 40 until 2026-11-22. Its default detector changed that day, for
+the reasons measured under "Boxes a second detector does not find", and the case now runs the
+default where it used to pin a model. A test compares this line with the script's own numbers.
+
+A count can hold while the thing counted falls apart, so three cases carry a second number:
+`pose` and `skeleton` the joints seen (24 of 34), and `bbox` what its judge reported (36
+confirmed, 16 for review). That last one catches a run whose judge did not run, which a count
+of boxes cannot.
 
 Run it with `python regress.py`. That script exists because this line used to be prose with no
 command behind it: reconstructing the eight invocations took six attempts, and four of the ones
 in the notes were wrong (`lane` needs `--lane-label`, `face` and `hand` need `--point-label`,
-`cuboid3d` needs `--ignore-bottom 0.10`, and `bbox 40` is `yolo11n`, not `yolo11s`, which gives
-52). The fixtures live in `fixtures/` for the same reason — they used to sit in a per-session
+`cuboid3d` needs `--ignore-bottom 0.10`, and the bbox count was 40 with `yolo11n` but 52 with
+`yolo11s`). The fixtures live in `fixtures/` for the same reason — they used to sit in a per-session
 scratchpad that is deleted between sessions.
 
 ## The two week-2 course jobs, and what they broke
@@ -438,6 +533,60 @@ so neither an anatomy check nor `--kp-conf` can catch it. When one arm hides the
 wrist by eye. A rule that rejected crossing limbs would have deleted correct joints in exactly
 these poses.
 
+**Small and far people are not found, and the input size stays where it is.** `pose` and
+`skeleton` hand the picture to the model at its own size, 640 on the long side. On a street
+photo that leaves people out. Across 66 photos (the fixtures and 36 street scenes) the model
+drew 217 figures where a detector looking at the same pictures boxed 434 people, and on the
+crowd photo in `fixtures/testt` it finds 8 riders out of dozens.
+
+Ways to find more were measured on those 66 photos, and none of them is the default:
+
+| the model is shown | figures | what happened to the two close-up fixtures |
+|---|---|---|
+| 640, as now | 217 | whole figures, 13 and 11 joints seen |
+| the picture at its own size | 273 | the first became two scraps of 3 and 5 joints, the second kept 6 |
+| 1280 | 348 | 3 and 4 joints |
+| 1600 | 393 | the first lost outright, the second kept 4 |
+| 640, then 2 x 2 tiles at 640 | 295 | unchanged |
+
+A larger input finds more small people and takes close-up people apart, and close-up people
+are what the course's pose job is made of. The count of figures hides it: at 1280 the close-up
+fixtures still give 2. So `regress.py` now counts the joints seen as well, 24 of 34 on those
+fixtures, which two scraps of a person cannot match (forced to 1280 it reads 7).
+
+A second pass at 1280 that may only add figures was measured too. It would add 128 on those 66
+photos, most of them people 54 to 122 px tall. Looked at one by one, 115 sit on a real person
+from head to foot, 3 are on a person with the joints visibly off, 2 are not people (a face on
+a billboard, a jacket on a hanger) and 8 could not be called. It is not built in, for two
+reasons. The course's pose guideline wants exactly one skeleton in a picture, the driver's,
+and counts any other as an error. And on a person 80 px tall nobody can check a joint against
+that guideline's 5 px tolerance, so "sits on a real person" is all that was verified. It would
+not rescue the crowd photo either: at 1600 that photo gives 14 figures, because the riders
+further back are too small for this model at any size.
+
+**One skeleton a picture is the guideline's rule, and the tool reports it without enforcing
+it.** The course's pose guideline labels only the driver and counts a second skeleton as an
+error. `skeleton` writes every figure the model finds. On the 230 photos of the Day 4 keypoint
+lab, 88 got more than one skeleton, and until 2026-11-22 the coverage report said nothing about
+it on any of them, although it had always marked a second face. Now `--report` marks such a
+frame suspect, and the run itself names the frames:
+
+```
+2 frame(s) got more than one skeleton: 3, 7. The course's pose guideline wants one a picture, the driver's. Nothing was removed, so delete the others in CVAT; --report lists these frames as suspect
+```
+
+Nothing is removed, and that is on purpose. On pictures of one person the tool drew one skeleton
+127 times in 128 (the lab's 50 "easy" pictures, each looked at, and its 78 face crops), so a
+second skeleton nearly always is a second person, and someone has to say which of the two
+drives. That could not be measured: no cabin photo with two occupants was available to this
+tool's tests. `faceskel` keeps the largest face, but the same rule for bodies would have got the
+128th picture wrong. There a face fills the frame with 3 joints seen, a bystander is blurred
+behind it with 5 joints over a larger area, and "the largest" is the bystander (35,256 px² round
+his joints against 12,696). Going by the detector's own box the face is three times the
+bystander, so a rule built on that box would have chosen right on this picture. One picture is
+not a measurement, so no rule is built in. On the course's own pose job the question never came
+up: 20 frames, 20 skeletons.
+
 ## Review scores: which regions to check first
 
 `seg` and `segmask` sometimes call a pole, a railing or a smear on the road a **person**. On the
@@ -507,6 +656,76 @@ Adding a person needs stronger evidence than confirming one, so `--recover-conf`
 `--corroborate-conf` (0.05). Recovery costs a second segmenter, measured at **+2.1 s per run
 (+15%)** in separate processes; `--no-recover-misses` turns it off.
 
+A rider counts as a person the segmenter did outline. Until 2026-11-21 only `person` regions
+counted, so every rider the detector boxed was reported as missed. On 36 street photos the run
+listed 58 people to draw by hand, and 49 of them were already outlined as `rider`. It now lists 9.
+
+### Riders and scooters: two classes taken from the detector
+
+The segmenter learned its classes on Cityscapes, which is German streets. In front of a street
+full of scooters it gets two things wrong, and the detector that already vouches for its regions
+is right about both. Measured on 70 photos, 36 of them busy street scenes, with every region
+below judged by eye:
+
+| | what the segmenter wrote | what was there |
+|---|---|---|
+| two-wheelers | 48 `bicycle` regions that only a detector motorcycle box covered | 44 scooters and motorbikes, 2 pedal cyclos, 2 carts |
+| people | 160 riders: 99 as `person`, 61 as `rider` | where it wrote `rider` it was right 61 times in 62 |
+
+So `seg` and `segmask` correct these two classes from the detector, and nothing else.
+
+**Which two-wheeler.** A `bicycle` or `motorcycle` region is written as the other kind when a
+detector box of that kind covers it and no box of its own kind does. That put 42 of the 44 right
+and made 2 wrong, both pedal cyclos the detector calls motorcycle at 0.66 and 0.72. Confidence
+does not separate those from the scooters, so every such change is scored 0.4 and lands in the
+review filter. "No box of its own kind" is there because of one photo: a motorbike parked behind
+a bicycle sits inside the bicycle's box, and a first version that let the surest covering box
+decide turned that correct motorcycle into a bicycle.
+
+**Who is riding.** A `person` region is matched to the detector person whose box overlaps it
+most, and that person is asked the question `bbox` asks (see "People on two-wheelers" below).
+The two boxes have to overlap by 0.3 as IoU. Under that, a woman standing behind a rider took
+his box and came out a confirmed rider.
+
+| evidence | riders, of the 99 written as person | pedestrians written as rider |
+|---|---|---|
+| sure: a two-wheeler at 0.50 or more | 35 | 0 |
+| thin: 0.15 to 0.50, scored 0.4 | 38 | 7 |
+| none, stays `person` | 26 | |
+
+The 7 are a vendor walking her bicycle, walkers the detector drew a phantom bike under, and
+someone standing among parked scooters. All 7 are flagged. Leaving the thin calls alone would
+keep 38 riders mislabelled with no flag on them.
+
+One run over the 36 street photos now writes 86 person regions as rider, 50 of them flagged, and
+38 bicycle regions as motorcycle. Those are the counts the offline measurement predicted. The
+run still writes 1,730 shapes; regions scored for review go from 185 to 235, which is the 50
+flagged riders.
+
+As a check outside that world the two rules were run over 250 COCO photos, which have real
+bicycles in them. They changed 5 of 686 person, bicycle and motorcycle regions: 4 correctly, and
+one pedestrian among parked scooters became a rider on thin evidence. No real bicycle was renamed.
+
+What this does not cover:
+
+- None of it was measured on the course's own frames.
+- 26 of the 99 riders stay `person`. 117 more person regions near a two-wheeler were never
+  judged, because no rule reaches them, so 26 is a floor.
+- A pedal cyclo comes out as a motorcycle, flagged.
+- The course's segmentation guideline calls anyone controlling or sitting on a vehicle a rider.
+  The rule knows two-wheelers only, so someone in a tuk-tuk or a cyclo stays whatever the
+  segmenter called them.
+- The repair runs only between classes the detector is checking and only into labels the job
+  has. The rider half also stands down for a detector that has a rider class of its own.
+- It does not run with a semantic `--model`, which gives one region per class: a rule about one
+  person makes no sense for a region that is every person in the frame.
+- `--classes` filters on the class that is written. `--classes person` no longer returns the
+  people now written as rider; ask for `person,rider`.
+- A person the missed-person pass recovers is still written as `person`, on a two-wheeler or not.
+  That pass recovered 3 people on the 36 photos and none of them was checked for this.
+
+`--no-repair-classes` turns it off.
+
 ### Draw order: what the export actually paints
 
 A CVAT polygon cannot have holes, so the road polygon around a car covers the car too. CVAT's
@@ -559,30 +778,69 @@ outlines and exports worse on the same frames (2.23%). This needs `shapely`, now
 
 ### Boxes a second detector does not find
 
-`bbox` runs its registry judge, `yolo11s.pt`, by default. A box the judge also finds (same class,
-IoU of at least 0.5) gets score 1.0, and one it does not find gets 0.4. On the `segtest` frames,
-with `yolo11n` proposing, 4 of 40 boxes landed in review and all 4 needed fixing: an SUV called
-bus, the roof of a bus called car, a "bus" over an empty median, and a real pedestrian boxed from
-the head to the waist only. Three of the four had confidences between 0.62 and 0.67, so no
-confidence cut would have found them. Nothing is deleted. `--min-agreement 0.5` deletes the
-unconfirmed boxes instead, and on these frames that also deletes the real pedestrian. The judge
-adds about 0.15 s to a 3-frame run, and `--ensemble ""` turns it off.
+`bbox` runs two detectors. One proposes the boxes and the other judges them. A box the judge
+also holds (same class, IoU of at least 0.5) gets score 1.0, and one it does not hold gets 0.4.
+Nothing is deleted. Since 2026-11-22 `yolo11s.pt` proposes and `yolo11n.pt` judges.
 
-What it cannot catch is a mistake both detectors make: both put two people standing close
-together into one box, so that box is confirmed. A class the judge has no name for gets no score
-rather than a review flag, and a judge that is the same model as the primary is left out, since
-it could only agree.
+Until then it was the other way round, because this README held that the judge has to be the
+stronger model. It does not. Agreement is symmetric: the same pairs of boxes agree whichever
+detector proposes, so the confirmed boxes are the same either way. What the roles decide is
+whose one-sided boxes get written. That was measured on 50 photos (6 BDD dashcam frames, 5
+dashcam-like fixtures and 39 street photos), with every box that only one detector held looked
+at:
+
+| a box only this detector holds | boxes | right | a scrap or a second box | tuk-tuk or cyclo | wrong | unclear |
+|---|---|---|---|---|---|---|
+| `yolo11s` | 199 | 159 | 5 | 7 | 15 | 13 |
+| `yolo11n` | 68 | 38 | 5 | 5 | 15 | 5 |
+
+On the 11 dashcam frames alone it is 22 right of 24 against 3 right of 8. Where the two put
+different classes on one object, `yolo11s` was right 11 times and `yolo11n` 3: `yolo11n` calls
+SUVs truck. Six of `yolo11s`'s 15 wrong boxes are light trails in one long-exposure night photo.
+
+| what a run writes on those 50 photos | boxes | left for review | one-sided boxes among them that are not right | real objects the other detector found that this run leaves out |
+|---|---|---|---|---|
+| `yolo11n` proposes, `yolo11s` judges (until 2026-11-22) | 566 | 144 | 37, and 7 unclear | 172 |
+| `yolo11s` proposes, `yolo11n` judges (now) | 712 | 268 | 35, and 17 unclear | 43 |
+
+The new order writes 129 more real objects. The wrong boxes it writes are about as many, 35
+against 37, with more that could not be called. The run time is the same, 8.5 s against 8.6 s
+for 36 photos, because both models run either way. The command line itself, run folder by
+folder in both orders, printed exactly the counts this table was built from.
+
+**A review score says something else now.** With `yolo11n` proposing, a flagged box was about as
+often wrong as right. On the `segtest` frames 4 of 40 boxes were flagged and all 4 needed
+fixing: an SUV called bus, the roof of a bus called car, a "bus" over an empty median, and a
+pedestrian boxed from the head to the waist only. With `yolo11s` proposing, 16 of 52 are flagged
+on those frames and 15 of them are right as drawn: ten far or parked cars, four pedestrians, and
+that SUV, now called car. The wrong one is `yolo11s`'s own bus box over the median. The flag now
+means that only one detector saw the box, and about three in four such boxes are fine. It is
+still where to look first. In a sample of 60 boxes both detectors hold, the only ones not right
+were three tuk-tuks and cyclos, which both box and the guideline has no class for, and one more
+could not be called.
+
+`--min-agreement 0.5` deletes the unconfirmed boxes. Do not use it with this pairing: on
+`segtest` it would delete 15 real objects to remove one wrong box. `--ensemble ""` turns the
+judge off. A model never judges itself: name `--model yolo11n.pt` and `yolo11s.pt` judges it,
+and `yolo11s.pt` judges any other model too. Until 2026-11-22 the guided mode's recommended
+choice named `yolo11s.pt` while that was the only judge on the list, so it wrote boxes that
+nothing had checked.
+
+What the judge cannot catch is a mistake both detectors make. Both put two people standing close
+together into one box, so that box is confirmed, and both box a tuk-tuk as a car or a truck.
+Both can also box the recording car's own bonnet as a car. That one is caught by where the box
+sits and not by the judge: see "The recording car's own bonnet" below. A
+class the judge has no name for gets no score rather than a review flag. A rider and the bike
+under them overlap so much that their two boxes can count as one place: of 36 places where the
+detectors seemed to disagree about a class, 13 were that, one detector holding the rider and the
+other the bike.
+
+Writing both detectors' boxes was measured and not built. The 68 boxes only `yolo11n` holds
+would add 38 real objects and 25 boxes that are not right, and on the dashcam frames 3 against 5.
 
 Checking boxes against the segmenter was the first idea, and it did worse. It caught the same
 three wrong boxes but also flagged five real ones (small blurred cars, and a bus Mask2Former left
 unlabelled), and it costs a segmentation model per frame.
-
-**The detector matters more than the judge.** `yolo11s` finds 15 real objects on these frames
-that `yolo11n` misses, mostly parked cars, and gets the SUV's class right, at the cost of one
-oversized bus box. A missed box has to be drawn from scratch, so prefer `--model yolo11s.pt`. The
-default judge is then the same model and is left out, so those boxes carry no review score.
-Having the better detector and review scores at once needs a judge stronger than `yolo11s`, and
-no such weights are on this machine.
 
 **On BDD dashcam footage the 0.25 default misses most vehicles.** On the three BDD100K frames in
 the Day 3 lab, `yolo11s` at `--conf 0.25` boxes about one visible vehicle in five, and `yolo11n`
@@ -593,8 +851,102 @@ which include an elevated highway and a night street, 17 of 24 were right. The w
 a pole and a bus shelter called bus, two median planters called car, a person called car and a
 driver seen through a bus windscreen. That is the pole-called-person failure this tool works to
 avoid, so the default stays at 0.25. On dashcam footage, pass `--conf 0.10` if your team checks
-every box anyway. The real fix is a detector trained on BDD, such as the registry default, which
-needs `--trust-weights`.
+every box anyway. The real fix is a detector trained on BDD, such as
+`dronefreak/bdd100k-yolo11m`, which this tool loads only with `--model` and `--trust-weights`.
+
+### The recording car's own bonnet
+
+A dashcam films over its own bonnet, or over its dashboard through the glass, and a COCO detector
+calls that band along the bottom of the frame a car. On 22 BDD100K frames (6 from the Day 3 lab
+and 16 from the Day 11 lab, every one looked at) the recording car shows on 16. `yolo11s` boxed
+it as `car` on 4 of them, at 0.30 to 0.63, and `yolo11n` held the same box on 2 of those. So two
+of the four were written as confirmed, and until 2026-11-22 nothing stopped that.
+
+The course's box guideline has no rule for the recording car. What it does say is that a case
+with no rule goes to review and that annotators don't invent one. The course's road guideline is
+plainer: the car's own body is not labelled. So `bbox` keeps the box, scores it 0.4 whatever the
+judge said, and names the frames at the end of the run:
+
+```
+2 box(es) on 2 frame(s) run along the bottom of the frame from side to side, as the recording car's own bonnet does: frame 3, 9. Scored 0.4 for review whatever the judge said. The course's box guideline has no rule for the recording car, so delete them or ask the mentor; --report lists these frames as suspect
+```
+
+| the four bonnet boxes on those 22 frames | before | now |
+|---|---|---|
+| written as confirmed | 2 | 0 |
+| written for review | 2 | 4 |
+
+The box is told by its place and not by its class. It runs at least nine tenths of the frame's
+width, its bottom edge is within 3% of the frame's bottom, and its top edge is in the lower half.
+That was checked on 93 pictures: those 22, the 12 fisheye frames of the Day 11 lab, 39 street
+photos and 20 fixture and test pictures. Of the 995 boxes `yolo11s` writes on them the rule
+picks the four on a bonnet and no other. The widest real object is a lorry that fills its picture,
+0.86 of the width and nearly all of the height. Asked down to a confidence of 0.05 the two
+detectors draw 5,041 boxes on the same pictures, and the rule picks 18 of them. Every one is on a
+recording car, 12 different cars in all.
+
+The box isn't deleted, because that would be this tool making up the rule the guideline leaves to
+the mentor. And `--ignore-bottom` still does nothing for `bbox`, since no single line fits a job
+of mixed clips. The four boxes start at 73% to 83% of the frame's height, so at the 0.12 this
+README uses for `seg` none of them lies wholly below the line, and 6 of the 22 frames show no
+bonnet at all.
+
+Not measured: the course's own frames, a camera on a motorbike or in a lorry cab (its own parts
+may not run the whole width), and `--task tracking`, where the same box would become a track.
+There is no dashcam video on this machine to try that on. The three numbers were set after every
+example had been looked at, so no picture was held back to test them. On the fisheye frames the
+car's own body drew two other boxes, a "motorcycle" over the whole rear view and a "pedestrian"
+on the bumper. The rule doesn't catch those. They came out for review only because one detector
+alone held them.
+
+### People on two-wheelers: rider or pedestrian
+
+BDD100K calls a person on a bicycle or motorcycle a `rider`. A COCO detector has one word,
+`person`, so on a job that has a `rider` label every rider used to come out as `pedestrian`.
+The judge could not catch it, because it says `person` as well. Counted on photos where each
+person was judged by eye (the fixtures, 36 street photos from the Day 8 lab, 250 COCO photos):
+139 riders, 139 labelled pedestrian.
+
+`bbox` now calls a person a rider when a two-wheeler box sits under them in riding position:
+the two boxes share at least half the narrower one's width, the head is above the bike, the
+person's box ends inside the bike's height, and the two are about the same size. A box cannot
+tell a rider from someone standing right behind a parked bike, so the call comes in two
+strengths, by the confidence of the surest two-wheeler under the person:
+
+| Two-wheeler confidence | What is written |
+|---|---|
+| under 0.15 | pedestrian, as before |
+| 0.15 to 0.50 | rider, scored 0.4 so it shows under Filters -> Score < 0.5 |
+| 0.50 or more, and the judge sees a rider there too | rider, confirmed |
+
+Measured with `yolo11s` proposing and `yolo11n` judging, the default since 2026-11-22:
+
+| | riders, of 156 | pedestrians wrongly called rider |
+|---|---|---|
+| confirmed rider | 70 | 0 |
+| rider, flagged for review | 49 | 5 |
+| left as pedestrian | 37 | |
+
+The 5 mistakes are all people standing beside or behind a parked bike, and all 5 are in the
+review tier. The pedestrians that really test the rule are few: 30 people near a two-wheeler
+for this proposer, among several hundred pedestrians in all. The rule was first measured the
+other way round, `yolo11n` proposing and `yolo11s` judging: 52 of 139 riders confirmed, 42 more
+flagged along with 5 pedestrians, 45 left. Thresholds picked then on half of the street photos
+gave no confirmed mistake on the other half, and no pedestrian is confirmed as a rider under
+either order. With `yolo11s` and no judge the rule confirms 86 of 156, flags 33 along with 5
+pedestrians, and leaves 37.
+
+What it does not do. 37 riders stay pedestrian because no two-wheeler was boxed under them,
+mostly riders half hidden in a crowd. A two-wheeler fainter than the detection threshold counts
+as evidence but is not written as a box, so a flagged rider can appear with no vehicle drawn.
+The rule runs only where the job has a `rider` label and the detector has no rider class of its
+own, and `tracking` does not use it. `--no-riders` switches it off.
+
+Two details came with it. Where riders are looked for, the detector is asked for boxes down to
+0.15, and the boxes at the normal threshold come out identical (checked on all 106 fixture
+frames). And `--min-agreement` now counts pedestrian, person and rider as one object, so a
+proposer and a judge who disagree about whether someone is riding flag that person for review
+and do not delete them.
 
 ### Cuboids no detector box covers
 
@@ -719,16 +1071,121 @@ than left to be discovered later.
 | `polygon` | seg, drivable | — |
 | `polyline` | lane | — |
 | `points` | face, hand, pose | — |
-| `cuboid` | cuboid3d, 2D layout only | the 3D layout exists in `cvatkit` but no adapter writes it |
+| `cuboid` | cuboid3d (2D layout), lidar3d (3D layout) | — |
 | `ellipse` | nothing | not built |
 | `mask` | segmask | — |
 | `skeleton` | skeleton | — |
-| `shapes[]` | every task but `tracking` | — |
-| `tracks[]` | `tracking` | — |
+| `shapes[]` | every task but `tracking` and `lidar3d` | — |
+| `tracks[]` | `tracking`, `lidar3d` | — |
 | `tags[]` | nothing | no image-level classification |
 
 Nothing here has been scored against ground truth, because none exists. Correctness is
 still for a human to judge in CVAT.
+
+## lidar3d: 3D cuboid tracks for a point-cloud job
+
+The week-3 course job is nuScenes data: per frame a 32-beam LiDAR sweep and six camera
+pictures, in sequences of 20 frames 0.5 s apart. Its guideline wants 3D cuboid **tracks** in
+eight classes, each within a range: vehicles to 50 m, pedestrians and two-wheelers to 40 m,
+barriers to 30 m.
+
+```
+python annotate.py --task lidar3d --job 2801 --user ME --dry-run --stats
+python annotate.py --task lidar3d --job 2801 --user ME --push
+python annotate.py --task lidar3d --images fixtures/lidar2801 --dry-run --stats
+```
+
+The frames are cut into sequences by name (`G07-M1-A-000001.pcd` belongs to `G07-M1-A`), and
+within each one:
+
+1. `lidar3d.py` runs CenterPoint (pillar 0.2, trained on nuScenes) on every sweep.
+   mmdetection3d cannot be installed on this Python, so the network is rebuilt from plain
+   PyTorch layers named as in the checkpoint. The weights load with `strict=True` after their
+   SHA-256 is checked, and the pickle is opened with `weights_only=True`.
+2. `track3d.py` works out how the recording car moved, by aligning the above-ground points of
+   each sweep with the sweep before, and links the boxes in the first sweep's frame. A track's
+   speed comes from its own boxes. The detector's velocity is no use from a single sweep: it
+   reported 0.03 of the real speed, having been trained on ten.
+3. Each track gets one size (the score-weighted median of its boxes), a yaw from the box axis
+   pointed the way it moves, its gaps of up to 5 frames filled, and every cuboid standing on
+   the bottom its detector box had.
+4. A track is written when its best box clears its group's score and it comes within its
+   range. A vehicle also needs 3 boxes, unless it starts or ends with its sequence. A track is
+   cut where it leaves its range, because the guideline gives a returning object a new track,
+   and closed with an outside shape.
+
+Before the model runs, each file's point count is checked against the count CVAT lists for
+that frame, so files matched to the wrong frames stop the run instead of being labelled.
+
+**Measured on job 2801, the only data it has met.** 299 tracks linked, 111 written. 94 tracks
+were judged by eye on a top view, a side view and the camera picture that sees them:
+
+| group | written | judged | real | could not be called |
+|---|---|---|---|---|
+| vehicle | 69 | 28 | 20, 2 of them in the wrong vehicle class | 4 |
+| barrier | 37 | 21 | 19 | 0 |
+| pedestrian | 5 | 5 | 3 | 2 |
+
+Two_wheels is not written at all: not one of the 10 two-wheeler tracks judged was a
+two-wheeler. They were survey tripods, poles, a car's rear and a parked Jeep. Lower score
+floors do not buy back what it misses either. On two whole frames it missed a standing
+pedestrian at 26 m and two moving vehicles at 42-45 m, all found by the detector but scored
+under the floors, and in an unbiased sample the long low-scoring vehicle and pedestrian tracks
+were 5 wrong and 1 unclear.
+
+**A second model has to agree.** `pointpillars.py` runs PointPillars (FPN, also trained on
+nuScenes, from the same model zoo, rebuilt and checked the same way) on every sweep, and a
+vehicle or barrier track is written only if it put a box of the same group within 2 m of one
+of the track's boxes: at least 0.3 for a vehicle, 0.2 for a barrier. The two models share the
+training data but not the method: CenterPoint finds centres on a heat map, PointPillars fits
+fixed anchors. On job 2801 that check drops 5 of the 111 tracks, and all 5 had been judged by
+eye: two construction vehicles that were not there, a signboard and a sign called barriers,
+and one real barrier seen on a single frame. Every judged real vehicle and pedestrian passes.
+The cut-offs were read off this same job, so that is all the evidence there is, and what both
+models get wrong together stays (a "car" in the trees passes both). `--no-lidar-judge` writes
+without it.
+
+**Claude can look at the camera pictures (`--lidar-review`, off by default).** For each track the
+tool would write, `camreview.py` draws the box on the picture from the camera that sees it,
+crops round it and asks Claude (`claude-opus-5-5`) whether a real object is there and which of
+the eight classes it is. A track called not real is not written; one called another class takes
+that class; unclear changes nothing. Measured on job 2801 against 92 tracks judged by eye, for
+$0.78: of 48 real tracks 47 were called real and 1 unclear, and of 30 wrong ones 23 were called
+not real, 3 unclear and 4 real (it accepts a real car next to a phantom box, because it is told
+the drawing may be a few degrees off: a point-cloud job carries no camera calibration). On the
+tracks the tool writes, it removes the "car" in the trees that both LiDAR models pass, and turns
+a pickup called Car into a Truck and a sign trailer called Car into a Trailer. It costs about one
+cent a track, sends one crop per track to Anthropic's API, reads the key from
+`ANTHROPIC_API_KEY` or a prompt that does not echo it, and prints the tokens and dollars at the
+end. The pictures come from the job and stay in memory; offline (`--images`) there are none, so
+nothing is asked.
+
+```
+python annotate.py --task lidar3d --job 2801 --user ME --lidar-review --dry-run --stats
+```
+
+Rebuilding PointPillars turned up one trap worth knowing: its fourth point feature is the
+point's age, not its intensity. Its training pipeline keeps x, y, z and time and drops
+intensity, where CenterPoint's keeps all five. Fed intensity, it put boxes 5 m tall 8 m under
+the road; fed age 0, it lands on CenterPoint's boxes within 0.02 to 0.5 m.
+
+Tried and dropped: two sweeps per frame (this one and the one before, moved into this frame,
+aged 0.5 s, the way the training input was built). The wrong tracks' scores fell, but at the
+floors it lost three real vehicles, two barriers and a pedestrian, and it found none of the
+misses.
+
+Each run also prints three things it does not decide. A gap-filled cuboid is not marked
+occluded, since a missed detection is not always a hidden object. A Car track 5.2 m or longer
+is counted, because the guideline calls a pickup a Truck and the detector mostly calls it car.
+Cuboids past their range are counted as left out.
+
+Flags that work on images are refused with this task rather than ignored: `--preview`,
+`--show`, `--clear` (it removes shapes, and this writes tracks), `--report`, and `--frames`
+and `--skip-annotated`, which would cut a sequence apart. `--limit` works, and a track that
+stops at the limit is still closed against the whole job, so nothing stays open on the frames
+that were not run. The point clouds load into memory only; `--cache` against a remote host
+needs `--allow-local-copy`, as for images. The regression case runs on `fixtures/lidar2801`,
+job 2801's 40 point clouds under their own names, kept local like every fixture.
 
 ## The two cuboid layouts
 
@@ -752,10 +1209,13 @@ poses chosen in advance so the right answer was known before CVAT was asked:
 - `scale` is the **full** extent per axis, not a half extent
 - `rotation[2]` is yaw, **positive**, right-handed about z
 
-**No adapter emits the 3D layout yet.** Converting a monocular detection from the camera
-frame into point-cloud coordinates needs a camera-to-LiDAR extrinsic that no data here
-supplies, and a guessed transform would put confidently wrong boxes into a real job. So
-`annotate.py` refuses *every* task against a 3D job rather than writing the wrong geometry.
+**`lidar3d` writes the 3D layout, from the LiDAR itself.** Converting a monocular detection
+from the camera frame into point-cloud coordinates would need a camera-to-LiDAR extrinsic that
+no data here supplies, and a guessed transform would put confidently wrong boxes into a real
+job. A detector that reads the point cloud needs no such transform: its boxes are already in
+the sweep's own coordinates. Every 2D task is still refused against a 3D job, and `lidar3d`
+is refused against a 2D job or one whose dimension could not be read, for the mirror-image
+reason (its metres would be read as pixels).
 
 **The 2D cuboids used to float above their cars.** The monocular model reports the centre of
 each box, and the code read it as KITTI's bottom centre, so the bottom face was drawn at the
@@ -801,9 +1261,21 @@ by agreement.
 A `.pt` file is a pickle, and `torch.load` executes code inside it. Fetching one from an
 arbitrary account is remote code execution on whoever runs this tool, and teammates run it.
 Repos outside `TRUSTED_PUBLISHERS` are refused unless `--trust-weights` is typed. This caught
-the BDD100K detector, which is the best model available for the bbox task on this data and
-also an individual's `best.pt` with no safetensors alternative. That trade is yours, not the
-tool's.
+the BDD100K detector, which was trained on this data and is also an individual's `best.pt` with
+no safetensors alternative. That trade is yours, not the tool's.
+
+Until 2026-11-21 that detector was also the `bbox` default, so a bare `--task bbox` was refused
+and the only way forward the message offered was the risky one. A default has to run for
+whoever types the command. It is now `yolo11s.pt` with `yolo11n.pt` as its judge, both from
+ultralytics (the other way round for one day; the section on boxes says why it changed), and
+the BDD100K weights are an explicit opt-in that `--tasks` prints:
+`--model dronefreak/bdd100k-yolo11m --trust-weights`. They have never been loaded on the
+machine this tool was written on, so nothing here says how much better they are.
+
+Two things follow from that change. `--task bbox --trust-weights` without `--model` used to
+load those weights and now runs the default with the flag idle, so the run says so and names
+the command that still loads them. And the refusal for an untrusted `--model` now ends by
+pointing at the safe route: leave the flag out.
 
 `.onnx`, `.tflite` and `.safetensors` are not pickles and execute nothing on load, which is
 why the cuboid and lane models needed no such gate.
@@ -924,6 +1396,30 @@ sign". All 46 light and sign boxes were judged by eye:
 A frame where the lane model finds no area at all gets the segmenter's road instead, and
 its note says so: that road is the whole carriageway, oncoming lanes included.
 
+**Dashed or solid is read from the paint, not from how the lane model cut the line up.** The
+demo used to call a line dashed only when the lane model returned its dashes as separate
+pieces, and it rarely does. On 28 road photos (the owner's 12 and the 16 front-camera frames of
+the Day 11 lab) the demo kept 59 lines. Each was judged by eye on a strip of the picture pulled
+straight under the line: 26 solid, 15 dashed, 11 not lane lines and 7 unclear.
+
+| | before | now |
+|---|---|---|
+| of the 26 solid lines, written `solid` | 25 | 26 |
+| of the 15 dashed lines, written `dashed` | 0 | 12 |
+
+The rule looks at the stretch between a line's first and last painted sample. On a dashed line
+that stretch is paint for 0.29 to 0.66 of the way, on a solid one for 0.77 to 1.00, and the cut
+is 0.72. A cut chosen on either half of the photos got every line of the other half right. For
+the 17 lines that the hand-made lab sample also labels, its style and the one judged here are
+the same.
+
+The 3 dashed lines still written `solid` are a single dash each. One unbroken stretch of paint
+is also what a short solid line looks like, and nothing in the paint tells the two apart. So a
+`solid` read off a stretch shorter than 0.11 of the diagonal says so in its note, and the
+frame's "needs a person" column counts it. That flag fell on 8 of the 41 lines: the 3 single
+dashes and 5 short solid lines. All 21 `solid` reads it left alone were solid lines. It also
+fell on 7 of the 18 lines that are not lane lines or could not be called.
+
 **The page (`demo_day11_ui.py`) answers only itself.** It listens on 127.0.0.1, which keeps
 other machines out. A page from another site, open in the same browser, could still send it
 requests, so it now refuses any request whose Host header is not this machine and any POST
@@ -936,8 +1432,12 @@ from anywhere on the disk.
 
 - Markings the lane model never draws stay missing. On one photo that was a double yellow
   centre line, the clearest marking in the picture.
-- `style` is `solid` unless the lane model returned the dashes separately, which it rarely
-  does, so dashed lines are usually mislabelled.
+- `style` is read from the paint only when the scene check ran. With `--no-scene`, or with no
+  segmenter, it goes back to counting the lane model's pieces, which got none of the 15 dashed
+  lines right, and the note says which way it was read. A single dash can't be told from a
+  short solid line. A solid line under broken shade or glare can read as dashed. And the cut
+  depends on the brightness step: it was measured at 20, and the two kinds overlap at 15 and
+  at 30. All of it comes from 41 lines on 28 daytime and dusk photos.
 - Two of the confirmed signs are a McDonald's sign and a shop sign. Both segmenters take
   them for traffic signs.
 - Signs that touch come back as one box.

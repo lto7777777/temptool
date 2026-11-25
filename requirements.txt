@@ -59,3 +59,16 @@ ai-edge-litert>=1.0         # import ai_edge_litert  measured 2.3.0
 # cuboid3d: monocular 3D detection as ONNX
 # ---------------------------------------------------------------------------
 onnxruntime>=1.18           # import onnxruntime    measured 1.20.1
+
+# ---------------------------------------------------------------------------
+# lidar3d: CenterPoint on the job's LiDAR (torch, above) and the tracker's
+# sweep alignment, which uses scipy's KD-tree.
+# ---------------------------------------------------------------------------
+scipy>=1.11                 # import scipy          measured 1.17.1
+
+# ---------------------------------------------------------------------------
+# lidar3d --lidar-review only: Claude on the camera pictures. Imported lazily,
+# so every other task runs without them.
+# ---------------------------------------------------------------------------
+anthropic>=2.0              # import anthropic      measured 2.14.0
+pydantic>=2.0               # import pydantic       measured 2.13.4, comes with anthropic

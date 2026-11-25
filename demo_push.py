@@ -33,8 +33,7 @@ FIX = demo.FIX
 
 # n, task, fixture folder, CVAT label type, adapter kwargs
 PLAN = [
-    (1, "bbox", "segtest", "rectangle", {"model": "yolo11n.pt",
-                                         "ensemble": ["yolo11s.pt"]}),
+    (1, "bbox", "segtest", "rectangle", {}),
     (2, "tracking", "panseq", "rectangle", {}),
     (3, "seg", "segtest", "polygon", {}),
     (4, "segmask", "segtest", "mask", {}),
@@ -53,7 +52,7 @@ def push_image_demo(host, token, n, task, folder, label_type, kw):
     """One demo: run the adapter, make a task, upload, push what it produced."""
     reg = an.load_registry()[task]
     kind = reg.get("kind", "shapes")
-    a = demo.Args(task, kw.pop("model", None) or reg["default_model"], **kw)
+    a = demo.args_for(task, **kw)
 
     frames = demo.frames_from(folder)
     shapes, totals = an.ADAPTERS[task](frames, demo.PROBE, a)

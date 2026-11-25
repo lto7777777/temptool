@@ -138,18 +138,22 @@ def main():
         # index equals the frame index CVAT will assign. CVAT sorts uploads
         # lexicographically, so any other local ordering would annotate the
         # right boxes onto the wrong frames.
-        frames = sorted(ck.local_frames(os.path.abspath(a.images)),
-                        key=lambda f: f["name"])
-        if not frames:
-            raise SystemExit("no images found in %s" % a.images)
+        try:
+            frames = sorted(ck.local_frames(os.path.abspath(a.images)),
+                            key=lambda f: f["name"])
+        except ck.BadInput as e:
+            raise SystemExit(str(e))
         for i, f in enumerate(frames):
             f["index"] = i
         paths = [os.path.join(os.path.abspath(a.images), f["name"])
                  for f in frames]
     else:
         here = os.path.dirname(os.path.abspath(a.image))
-        frames = [f for f in ck.local_frames(here)
-                  if f["name"] == os.path.basename(a.image)]
+        try:
+            found = ck.local_frames(here)
+        except ck.BadInput:
+            found = []
+        frames = [f for f in found if f["name"] == os.path.basename(a.image)]
         if not frames:
             raise SystemExit("could not load %s" % a.image)
         frames[0]["index"] = 0

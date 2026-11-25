@@ -91,6 +91,17 @@ class Args:
             setattr(self, k, v)
 
 
+def args_for(task, **kw):
+    """Args for one task as a bare command line would resolve them: the
+    registry's model unless one is named, and, for a task that is judged by
+    default, the registry's judge unless an ensemble is named."""
+    reg = an.load_registry()[task]
+    a = Args(task, kw.pop("model", None) or reg["default_model"], **kw)
+    if task in an.DEFAULT_JUDGED and "ensemble" not in kw:
+        a.ensemble = an.default_judges(reg, a.model)
+    return a
+
+
 def frames_from(folder, limit=None):
     fs = sorted(ck.local_frames(os.path.join(FIX, folder)),
                 key=lambda f: f["name"])
@@ -236,8 +247,7 @@ def render_shapes(frame, shapes, shape_type, names=None):
 
 def demo_simple(task, folder, shape_type, pick=0, limit=None, **kw):
     """Run one adapter and draw its shapes on a single frame."""
-    reg = an.load_registry()[task]
-    a = Args(task, kw.pop("model", None) or reg["default_model"], **kw)
+    a = args_for(task, **kw)
     frames = frames_from(folder, limit)
     shapes, _ = an.ADAPTERS[task](frames, PROBE, a)
     img, n = render_shapes(frames[pick], shapes, shape_type)
@@ -310,8 +320,7 @@ def demo_pcd3d():
 
 DEMOS = [
     (1, "bbox", "rectangle", "Object detection boxes",
-     lambda: demo_simple("bbox", "segtest", "rectangle", pick=0,
-                         model="yolo11n.pt", ensemble=["yolo11s.pt"])),
+     lambda: demo_simple("bbox", "segtest", "rectangle", pick=0)),
     (2, "tracking", "rectangle", "One identity held across 20 frames",
      demo_tracking),
     (3, "seg", "polygon", "Semantic segmentation as polygons",

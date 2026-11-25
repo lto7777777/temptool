@@ -36,6 +36,21 @@ ORDER = ("empty", "suspect", "incomplete", "ok")
 SHAPE_RULES = ("is not on the image's left", "is not above",
                "do not run down", "crosses itself")
 
+# One body skeleton a picture is the pose guideline's rule (sections 4 and 6:
+# only the driver is labelled, and a second skeleton is an error), as one face
+# is the face guideline's. Until 2026-11-22 only the face half was checked.
+# MEASURED that day on the 230 photos of the Day 4 keypoint lab: 88 got more
+# than one skeleton and the report said nothing about it on any of them.
+#
+# The frame is marked and nothing is removed, because nothing here can tell
+# which figure is the driver. On pictures of one person the tool drew one
+# skeleton 127 times in 128 (the lab's 50 "easy" pictures and 78 face crops),
+# so a second skeleton nearly always is a second person. No cabin photo with
+# two occupants was available to measure who drives. And the 128th picture
+# shows why "keep the largest" is not safe: a face filling the frame had 3
+# joints seen, and a bystander blurred behind it had 5 over a larger area.
+MANY_BODIES = "%d body skeletons labelled; the guideline wants only the driver's"
+
 
 # --------------------------------------------------------------------------
 # geometry helpers
@@ -229,6 +244,7 @@ def frame_rows(frames, shapes, labels, notes=None, proposed=()):
         probs = list(notes.get(num, []))
         regions = {}
         objects = 0
+        bodies = []
         for s in here:
             name = top.get(s.get("label_id"), "?")
             if s.get("type") == "skeleton" and name in FACE_REGIONS:
@@ -236,7 +252,11 @@ def frame_rows(frames, shapes, labels, notes=None, proposed=()):
                 continue
             objects += 1
             if s.get("type") == "skeleton" and _is_body(s, sub):
-                probs += body_problems(s, sub)
+                bodies.append(s)
+        if len(bodies) > 1:
+            probs.append(("suspect", MANY_BODIES % len(bodies)))
+        for s in bodies:
+            probs += body_problems(s, sub)
         if regions:
             objects += max(len(v) for v in regions.values())
             probs += face_problems(regions, sub)

@@ -25,20 +25,25 @@
       "label": "Object detection bounding boxes",
       "shape": "rectangle",
       "taxonomy": "bdd100k_det",
-      "default_model": "dronefreak/bdd100k-yolo11m",
+      "default_model": "yolo11s.pt",
+      "opt_in_model": "dronefreak/bdd100k-yolo11m",
+      "opt_in_why": "trained on BDD100K itself, so no domain gap, but its weights are a .pt pickle from an individual's account",
       "alternatives": [
+        "yolo11n.pt",
+        "dronefreak/bdd100k-yolo11m",
         "dronefreak/bdd100k-yolo11s",
         "dronefreak/bdd100k-yolov8m",
         "dronefreak/bdd100k-yolo26m"
       ],
-      "why": "Trained on BDD100K itself, which is where these images come from. Zero domain gap, unlike every Cityscapes checkpoint.",
+      "why": "A default has to run for whoever types the command, so both detectors are trusted ultralytics COCO weights. yolo11s proposes and yolo11n checks its boxes as the judge, because that order was measured (2026-11-22, 50 photos, every one-sided box judged by eye): of the 199 boxes only yolo11s held, 159 were right; of the 68 only yolo11n held, 38 were. With yolo11n proposing, 172 real objects the other detector had found went unwritten; this way round it is 43. COCO names are mapped onto the job's labels.",
       "status": "working",
-      "caveat": "ADAPTER VERIFIED with trusted ultralytics COCO weights: 40 boxes over 3 images, iou() unit-tested against 5 hand-computed cases, --min-agreement 0.5 drops exactly the 4 zero-agreement boxes, negative control yields 0, and a render shows disagreement landing on genuinely bad boxes (a bus spanning a median, an edge-clipped pedestrian). BUT the DEFAULT model dronefreak/bdd100k-yolo11m is still gated behind --trust-weights: its weights are a .pt pickle from an individual's account. COCO models work without that but are not BDD-trained, so quality on these images will differ.",
+      "caveat": "ADAPTER VERIFIED with trusted ultralytics COCO weights: 52 boxes over the 3 segtest images, 36 confirmed by the judge and 16 left for review. Looked at one by one, 15 of the 16 are right as drawn (ten far or parked cars, four pedestrians, an SUV the judge calls bus) and 1 is wrong (a bus box spanning an empty median). So a review score here says that only one detector saw the box, not that the box is probably wrong, and --min-agreement 0.5 would delete 15 real objects. iou() is unit-tested against 5 hand-computed cases and the negative control yields 0. The BDD100K-trained dronefreak/bdd100k-yolo11m is an OPT-IN behind --trust-weights: its weights are a .pt pickle from an individual's account, and they have never been loaded on the machine this was written on. COCO models are not BDD-trained: on dashcam frames they miss most far vehicles at --conf 0.25, and they box the recording car's own bonnet as a car (4 of 22 BDD frames, 2026-11-22); a box that sits there is kept and always scored for review.",
       "track": "bbox",
       "judges": [
-        "yolo11s.pt"
+        "yolo11s.pt",
+        "yolo11n.pt"
       ],
-      "judges_why": "IoU box fusion. A judge holding a same-class box overlapping by >= --iou-match counts as agreement. One judge gives a binary 0/1 score; two give 0/0.5/1."
+      "judges_why": "IoU box fusion. A judge holding a same-class box overlapping by >= --iou-match counts as agreement. One judge runs by default: the first one listed that is not the model itself, so yolo11s is checked by yolo11n and any other model by yolo11s. Agreement is symmetric, so which model proposes does not change which boxes are confirmed, only whose one-sided boxes are written. One judge gives a binary 0/1 score; two named with --ensemble give 0/0.5/1."
     },
     "pose": {
       "label": "Human body joints",
@@ -189,6 +194,24 @@
       "caveat": "CVAT mask points are [run lengths over the TIGHT CROP] + [left, top, right, bottom], bounds INCLUSIVE, runs row-major, and the sequence always starts with a run of zeros so a mask whose first pixel is set carries a leading zero-length run. The runs must sum to exactly the box area; CVAT does NOT reject a mismatch, it draws the mask shifted.",
       "cvat_layout_note": "Verified against CVAT MaskConverter.dm_mask_to_cvat_rle inside the running container: 6 of 6 hand-built patterns encode byte for byte identically, checkerboard and leading-zero cases included. PUSHED AND VERIFIED END TO END 2026-11-14 (task 23, job 22, 3 frames, 86 masks, 15 classes): the server stored all 86 as type mask, and decoding every stored shape inside the container with CVAT MaskConverter.cvat_rle_to_dm_rle gave pixel arrays IDENTICAL to cvatkit.rle_decode on all 86, 1,119,212 annotated pixels. That tests CVAT INTERPRETATION of the bytes, not storage echoing them back.",
       "track": "seg"
+    },
+    "lidar3d": {
+      "label": "3D cuboid tracks from LiDAR, for a point-cloud job",
+      "shape": "cuboid",
+      "dimension": "3d",
+      "kind": "tracks",
+      "taxonomy": "course_3d_guideline (nuScenes classes mapped to its 8 labels)",
+      "default_model": "models/centerpoint_02pillar_second_secfpn_circlenms_4x8_cyclic_20e_nus_20220811_031844-191a3822.pth",
+      "judges": ["models/hv_pointpillars_fpn_sbn-all_4x8_2x_nus-3d_20210826_104936-fca299c1.pth"],
+      "alternatives": [
+        "CenterPoint voxel 0.1 / 0.075 checkpoints from the same mmdetection3d model zoo (stronger as published, but they need sparse 3D convolution, which plain PyTorch does not have)",
+        "AutowareFoundation/lidar_centerpoint (ONNX, LiDAR input; not tried)"
+      ],
+      "why": "The week-3 job is nuScenes data (a 32-beam LiDAR sweep and six camera pictures per frame), so a detector trained on nuScenes is the closest match there is. CenterPoint pillar 0.2 is the mmdetection3d checkpoint that needs no sparse convolution, so it is rebuilt in plain PyTorch in lidar3d.py and loads with strict=True, its SHA-256 checked first and its pickle opened with weights_only=True. The guideline wants TRACKS: track3d.py works out how the recording car moved by aligning each sweep with the one before, links the boxes in the first sweep's frame, locks each track's size, points its yaw along the box axis and the motion, fills gaps, and cuts a track where it leaves the guideline's range.",
+      "status": "working-pushed-read-back",
+      "caveat": "MEASURED ON JOB 2801 ONLY (2 sequences, 40 frames), by judging 94 tracks by eye on the LiDAR and the six camera pictures. Of what it writes: vehicles 20 real of 28 judged (83% of those that could be called), barriers 19 of 21, pedestrians 3 of 5 with the other 2 not callable. A SECOND MODEL (pointpillars.py, PointPillars FPN on nuScenes) must see each vehicle (score 0.3) and barrier (0.2) track: it drops 5 of the 111, all judged by eye, 4 wrong and 1 real barrier seen on one frame; --no-lidar-judge turns it off. OPT-IN CAMERA REVIEW (--lidar-review, camreview.py): Claude looks at each track's camera crop; not real -> not written, another class -> relabelled; on 92 judged tracks 47/48 real called real, 23/30 wrong called not real, $0.78. Two_wheels is OFF: 0 of 10 two-wheeler tracks judged were two-wheelers. Misses seen on whole frames: a standing pedestrian at 26 m and two moving vehicles at 42-45 m, all scored under the thresholds, which cannot be lowered without letting in more wrong tracks than right ones. One sweep goes in where the model was trained on ten; two sweeps were tried and lost real tracks. Gap-filled frames are NOT marked occluded. A pickup is a Truck in the guideline but the detector calls most of them car; the run counts the Car tracks long enough to be one. The camera pictures were only used to judge, never by the tool.",
+      "cvat_layout_note": "A 3D track's shapes are type cuboid with points = (x, y, z centre, 0, 0, yaw, length, width, height, then seven zeros) in that frame's own sensor coordinates; layout and meaning settled on a local CVAT 2.74.1 (cvatkit.cuboid_3d). There is a shape on every frame of the track, so CVAT interpolates nothing, and the track ends with an outside shape unless it reaches the job's last frame.",
+      "track": null
     }
   }
 }

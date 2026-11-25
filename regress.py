@@ -40,7 +40,12 @@ CASES = {
     # one real person the segmenter merged into a bus, recovered from the
     # second segmenter's outline (B2). --no-recover-misses gives 161 again.
     "seg":      ("segtest",   [], 162, 3),
-    "bbox":     ("segtest",   ["--model", "yolo11n.pt"], 40, 3),
+    # 40 -> 52 on 2026-11-22, investigated (backlog P16): the DEFAULT changed.
+    # yolo11s proposes now and yolo11n judges, and this case runs the default
+    # where it used to pin yolo11n. The 12 extra boxes were looked at with
+    # the rest of what only yolo11s finds on these frames: 15 of its 16
+    # unconfirmed boxes are right. --model yolo11n.pt gives 40 again.
+    "bbox":     ("segtest",   [], 52, 3),
     # 3 -> 2 on 2026-11-16, investigated (B15): the third "person" was a
     # raised fist in pointing_up.jpg, 1 joint of 17 scored above 0.5. pose
     # now drops a figure with fewer than --min-joints joints seen, as
@@ -78,6 +83,12 @@ CASES = {
     # break into several polygons and a mask never does.
     # 86 -> 87 for the same recovered person; see "seg" above.
     "segmask": ("segtest", [], 87, 3),
+    # TRACKS of 3D cuboids over job 2801's 40 point clouds (two sequences of
+    # 20), kept under their own names so the sequences can be found. 106 =
+    # the 111 the score floors keep (69 vehicles, 37 barriers, 5 pedestrians,
+    # the set the judged tracks came from) less the 5 the second model does not
+    # see (2026-11-25; 111 with --no-lidar-judge). README, "lidar3d".
+    "lidar3d": ("lidar2801", [], 106, 40),
 }
 
 # The point-cloud fitting is not a CVAT adapter and has no shape count, so it
@@ -91,8 +102,60 @@ PCD = {
                                 4, 1.5, 1.5),
 }
 
+# Joints the pose model is expected to SEE on its fixture, for the two tasks
+# that write joints. A count of figures cannot tell a whole person from a
+# scrap of one. MEASURED 2026-11-21 (backlog P6): shown the same pictures at
+# 1280 instead of its own 640, the model still returns 2 figures on mptest, so
+# "2 shapes" holds, but they are the lower halves of the two people with 3
+# and 4 joints where the whole figures have 13 and 11.
+JOINTS = {"pose": 24, "skeleton": 24}
+JOINT_LINE = {
+    # pose leaves hidden joints out: "10 hidden joint(s) left out of 2 figure(s)"
+    "pose": re.compile(r"(\d+) hidden joint\(s\) left out of (\d+) figure\(s\)"),
+    # skeleton keeps all 17 and marks them: "10 joint(s) of 34 marked outside"
+    "skeleton": re.compile(r"(\d+) joint\(s\) of (\d+) marked"),
+}
+
+# What the default bbox run should say about its judge: (confirmed, left for
+# review). A count of boxes cannot tell whether a judge ran at all. Until
+# 2026-11-22 the path the guided mode recommended wrote the same 52 boxes
+# with no review score on any of them, because its model was also the only
+# judge the registry listed (backlog P16).
+REVIEWED = {"bbox": (36, 16)}
+REVIEW_LINE = re.compile(r"boxes: (\d+) confirmed by a judge, (\d+) left for review")
+
 COUNT = re.compile(r"(\d+) (?:shapes|tracks) over (\d+) frames")
 GAPPY = re.compile(r"(\d+) track\(s\) kept, spans .*?; (\d+) had gaps")
+
+
+def joints_seen(task, text):
+    """Joints the pose model saw, read from a pose or skeleton run's own
+    summary line. None when the run printed no such line."""
+    m = JOINT_LINE[task].search(text)
+    if not m:
+        return None
+    hidden, other = int(m.group(1)), int(m.group(2))
+    return (17 * other if task == "pose" else other) - hidden
+
+
+def joint_check(task, text):
+    """(joints seen, matches the record) for a task with joints on record,
+    None for every other task. A run with no summary line does not match."""
+    if task not in JOINTS:
+        return None
+    seen = joints_seen(task, text)
+    return seen, seen == JOINTS[task]
+
+
+def review_check(task, text):
+    """((confirmed, for review), matches the record) for a task whose judge is
+    on record, None for every other task. A run in which no judge reported
+    does not match."""
+    if task not in REVIEWED:
+        return None
+    m = REVIEW_LINE.search(text)
+    got = (int(m.group(1)), int(m.group(2))) if m else None
+    return got, got == REVIEWED[task]
 
 
 def invocation(task):
@@ -112,9 +175,9 @@ def run_task(task):
         # than reporting zero shapes, which would look like a model failure.
         why = [l for l in text.splitlines()
                if l.strip() and not l.startswith(("WARNING", "INFO", "W0000"))]
-        return None, None, (why[-1][:160] if why else "no output")
+        return None, None, (why[-1][:160] if why else "no output"), text
     shapes, frames = hits[-1]
-    return int(shapes), int(frames), None
+    return int(shapes), int(frames), None, text
 
 
 def run_pcd(name):
@@ -227,9 +290,10 @@ def main():
         tasks.remove("seg")
 
     bad, line = [], []
+    joint_checks = 0
     for task in tasks:
         want_s, want_f = CASES[task][2], CASES[task][3]
-        got_s, got_f, why = run_task(task)
+        got_s, got_f, why, text = run_task(task)
         if why is not None:
             print("  %-9s REFUSED: %s" % (task, why))
             bad.append(task)
@@ -241,6 +305,27 @@ def main():
         line.append("%s %d" % (task, got_s))
         if not ok:
             bad.append(task)
+        joints = joint_check(task, text)
+        if joints is not None:
+            joint_checks += 1
+            seen, ok = joints
+            print("  %-26s %s of %d joints seen   %s"
+                  % (task + " joints", "none" if seen is None else seen, 17 * got_s,
+                     "ok" if ok else "EXPECTED %d; the figures are not the whole "
+                     "people they were" % JOINTS[task]))
+            if not ok:
+                bad.append(task + " joints")
+        reviewed = review_check(task, text)
+        if reviewed is not None:
+            joint_checks += 1
+            got, ok = reviewed
+            print("  %-26s %s   %s"
+                  % (task + " judge", "no judge reported" if got is None
+                     else "%d confirmed, %d for review" % got,
+                     "ok" if ok else "EXPECTED %d confirmed, %d for review"
+                     % REVIEWED[task]))
+            if not ok:
+                bad.append(task + " judge")
 
     pcds = [a.only] if a.only in PCD else ([] if a.only else sorted(PCD))
     for name in pcds:
@@ -298,7 +383,7 @@ def main():
               "until you know why they moved.")
         return 1
     print("\nall %d case(s) match the recorded baseline"
-          % (len(tasks) + len(pcds) + extra))
+          % (len(tasks) + joint_checks + len(pcds) + extra))
     return 0
 
 

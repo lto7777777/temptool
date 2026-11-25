@@ -1,10 +1,11 @@
 """Road-scene checks for the Day 11 road-elements demo.
 
-Three questions a lane model and a COCO detector cannot answer on their own,
+Four questions a lane model and a COCO detector cannot answer on their own,
 each settled here from the picture itself:
 
   is this polyline a lane marking?   lane_evidence + lane_verdict
   what colour is its paint?          paint_colour
+  is it dashed or solid?             paint_style
   where are the lights and signs?    class_boxes + merge_boxes, from a
                                      segmenter's traffic light / sign pixels
 
@@ -58,6 +59,28 @@ WEAK_PAINT = 0.40
 # threshold was tried in the Day 11 lab and failed twice on faded and night
 # paint; comparing inside the frame is what survives a change of lighting.
 YELLOW_SHIFT = 8.5
+# Dashed or solid, from the same per-sample paint flags: between a line's
+# first and last painted sample, the share that is paint. MEASURED 2026-11-22
+# on the 59 lines the demo kept on 28 road photos (the owner's 12 and the 16
+# front-camera frames of the Day 11 lab), each judged by eye on a strip of
+# the picture pulled straight under it: 26 solid, 15 dashed, 11 not lane lines
+# and 7 unclear. The 12 dashed lines that show two or more dashes measured
+# 0.29 to 0.66 and the 26 solid ones 0.77 to 1.00, so the cut sits between. A
+# cut chosen on either half of the photos got every line of the other half
+# right, and for the 17 lines the hand-made lab sample also labels, its style
+# and the one judged here are the same.
+#
+# The gap closes when PAINT_STEP moves: at a step of 15 a dashed line reaches
+# 0.81, and at 30 a solid one falls to 0.59. The two numbers go together.
+DASHED_FILL = 0.72
+# The other 3 dashed lines are a single dash each: one unbroken stretch of
+# paint, which is also what a short solid line looks like. Nothing in the
+# paint tells them apart, so a "solid" read off a stretch shorter than this
+# share of the diagonal is passed on as not sure. The three single dashes
+# measured 0.050 to 0.096 and five short solid lines 0.010 to 0.089; the
+# shortest solid line over the mark was 0.125. A thin margin, and only a flag:
+# all 21 solid reads it left alone were solid lines.
+ONE_DASH = 0.11
 
 VERDICTS = ("keep", "weak", "cross", "short", "edge", "nopaint")
 REASONS = {
@@ -104,6 +127,10 @@ def lane_evidence(lab, road, pts, off_frac=0.012, reach=3):
       contrast  median brightness step across all samples, None if no sample
                 had road beside it
       shift     median yellow shift (b axis) of the painted samples, or None
+      filled    share of paint between the first and last painted samples,
+                which a dashed line's gaps bring down; None with no paint
+      stretch   the length of that stretch as a share of the image
+                diagonal; None with no paint
 
     The line's own brightness is the brightest pixel within `reach` px
     across it, because a model's line is rarely on the paint's centre.
@@ -118,8 +145,8 @@ def lane_evidence(lab, road, pts, off_frac=0.012, reach=3):
                        for a, b in zip(pts[:-1], pts[1:])))
     off = max(5.0, W * off_frac)
     s, nrm = _across(pts)
-    both, steps, shifts = 0, [], []
-    for (x, y), (nx, ny) in zip(s, nrm):
+    both, steps, at, shifts = 0, [], [], []
+    for j, ((x, y), (nx, ny)) in enumerate(zip(s, nrm)):
         best = None
         for k in range(-reach, reach + 1):
             xa, ya = int(round(x + nx * k)), int(round(y + ny * k))
@@ -136,15 +163,34 @@ def lane_evidence(lab, road, pts, off_frac=0.012, reach=3):
         if best is not None and side:
             step = float(best[0]) - max(float(v[0]) for v in side)
             steps.append(step)
+            at.append(j)
             if step > PAINT_STEP:
                 shifts.append(float(best[2]) - float(np.median([float(v[2]) for v in side])))
     n = max(len(s), 1)
+    filled = stretch = None
+    fill = paint_fill([v > PAINT_STEP for v in steps])
+    if fill:
+        first, last, filled = fill
+        along = np.diff(s[at[first]:at[last] + 1], axis=0)
+        stretch = float(np.hypot(along[:, 0], along[:, 1]).sum()) / math.hypot(W, H)
     return {"angle": ang,
             "length": length / math.hypot(W, H),
             "both": both / float(n),
             "painted": sum(1 for v in steps if v > PAINT_STEP) / float(n),
             "contrast": float(np.median(steps)) if steps else None,
-            "shift": float(np.median(shifts)) if shifts else None}
+            "shift": float(np.median(shifts)) if shifts else None,
+            "filled": filled,
+            "stretch": stretch}
+
+
+def paint_fill(painted):
+    """Where the paint starts and stops in a run of per-sample flags, and how
+    much of that stretch is paint: (first index, last index, share). None
+    when no sample is painted. Pure."""
+    hit = [i for i, p in enumerate(painted) if p]
+    if not hit:
+        return None
+    return hit[0], hit[-1], len(hit) / float(hit[-1] - hit[0] + 1)
 
 
 def lane_verdict(ev):
@@ -169,6 +215,21 @@ def paint_colour(ev):
     if ev.get("shift") is None:
         return "other"
     return "yellow" if ev["shift"] >= YELLOW_SHIFT else "white"
+
+
+def paint_style(ev):
+    """(style, sure) from a line's evidence: "dashed" or "solid", and whether
+    the paint settles it. (None, False) when no paint was read.
+
+    Dashed when paint fills less than DASHED_FILL of the stretch it covers. A
+    solid read is not sure when that stretch is shorter than ONE_DASH, because
+    it may be a single dash of a dashed line.
+    """
+    if not ev or ev.get("filled") is None:
+        return None, False
+    if ev["filled"] < DASHED_FILL:
+        return "dashed", True
+    return "solid", ev["stretch"] >= ONE_DASH
 
 
 def class_boxes(sem, cls, min_side=6, min_px=12):
