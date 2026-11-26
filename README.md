@@ -1117,6 +1117,11 @@ within each one:
 Before the model runs, each file's point count is checked against the count CVAT lists for
 that frame, so files matched to the wrong frames stop the run instead of being labelled.
 
+Every run against a job first says what the job already holds. A push into a job that holds
+any tracks, shapes or tags stops there, before a model runs or a review is paid for, because
+lidar3d only adds: on job 2620 a push once put 87 tracks on top of 646 that were already
+there. `--allow-nonempty-job` pushes anyway.
+
 **Measured on job 2801, the only data it has met.** 299 tracks linked, 111 written. 94 tracks
 were judged by eye on a top view, a side view and the camera picture that sees them:
 

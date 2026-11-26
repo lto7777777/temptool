@@ -6074,8 +6074,8 @@ class HelpText(unittest.TestCase):
     def test_every_flag_says_what_it_does(self):
         import re
         entries = self.entries(self.full())
-        # 71 -> 73 on 2026-11-24: lidar3d's --lidar-min-score and --lidar-min-boxes; 74 on 2026-11-25: --lidar-judge; 75: --lidar-review.
-        self.assertEqual(len(entries), 75)
+        # 71 -> 73 on 2026-11-24: lidar3d's --lidar-min-score and --lidar-min-boxes; 74 on 2026-11-25: --lidar-judge; 75: --lidar-review; 76: --allow-nonempty-job.
+        self.assertEqual(len(entries), 76)
         bare = [flag for flag, lines in entries.items()
                 if len(lines) == 1 and not re.search(r"\S {2,}\S", lines[0].strip())]
         self.assertEqual(bare, [])
@@ -6151,7 +6151,7 @@ class HelpText(unittest.TestCase):
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as e:
             an.main(["--help"])
         self.assertEqual(e.exception.code, 0)
-        self.assertEqual(len(self.entries(out.getvalue())), 75)
+        self.assertEqual(len(self.entries(out.getvalue())), 76)
 
     @staticmethod
     def _reads():
@@ -8788,6 +8788,44 @@ class LidarMain(unittest.TestCase):
             self.assertEqual(seen["labels"], sorted(an.LIDAR_LABELS))
             self.assertIn(verdict, err.getvalue())
 
+    def test_a_push_into_a_job_that_holds_work_stops(self):
+        import contextlib
+        from types import SimpleNamespace
+        held = {"tracks": [{}] * 646, "shapes": [], "tags": []}
+        for push, dry, allow, refused in ((True, False, False, True), (True, True, False, False),
+                                          (True, False, True, False), (False, False, False, False)):
+            a = SimpleNamespace(job=2620, push=push, dry_run=dry, allow_nonempty_job=allow)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                why = an.nonempty_refusal(a, held)
+            self.assertEqual(why is not None, refused, (push, dry, allow))
+            self.assertIn("job 2620 already holds 646 track(s), 0 shape(s), 0 tag(s)", err.getvalue())
+            if refused:
+                self.assertIn("--allow-nonempty-job", why)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(an.nonempty_refusal(
+                SimpleNamespace(job=1, push=True, dry_run=False, allow_nonempty_job=False),
+                {"tracks": [], "shapes": [], "tags": []}))
+            self.assertIsNotNone(an.nonempty_refusal(
+                SimpleNamespace(job=1, push=True, dry_run=False, allow_nonempty_job=False),
+                {"tracks": [], "shapes": [{}], "tags": []}))
+
+    def test_main_stops_before_the_model_when_the_job_is_not_empty(self):
+        import contextlib
+        from unittest import mock
+
+        def never(*a, **k):
+            raise AssertionError("frames were fetched for a push that should have stopped")
+        with mock.patch.object(an.ck, "token_for", lambda h, u: "t"), \
+                mock.patch.object(an.ck, "job_dimension", lambda h, t, j: "3d"), \
+                mock.patch.object(an.ck, "get",
+                                  lambda h, p, t, binary=False: {"tracks": [{}], "shapes": [], "tags": []}), \
+                mock.patch.object(an.ck, "fetch_clouds", never), \
+                contextlib.redirect_stderr(io.StringIO()), \
+                self.assertRaises(SystemExit) as e:
+            an.main(["--task", "lidar3d", "--job", "5", "--push"])
+        self.assertIn("refusing to push into job 5", str(e.exception))
+
     def test_a_2d_job_refuses_the_3d_task(self):
         import contextlib
         import io
@@ -8815,6 +8853,7 @@ class LidarMain(unittest.TestCase):
                 mock.patch.object(an.ck, "fetch_clouds", lambda h, t, j, c=None: frames), \
                 mock.patch.object(an.ck, "fetch_frames", no_images), \
                 mock.patch.object(an.ck, "label_ids", lambda h, t, j: {"Car": 9}), \
+                mock.patch.object(an.ck, "get", lambda h, p, t, binary=False: {"tracks": [], "shapes": [], "tags": []}), \
                 mock.patch.dict(an.ADAPTERS, {"lidar3d": self._fake(seen)}), \
                 contextlib.redirect_stderr(err):
             an.main(["--task", "lidar3d", "--job", "5", "--dry-run"])

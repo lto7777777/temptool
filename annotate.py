@@ -3510,6 +3510,27 @@ def adapter_lidar3d(frames, label_map, a):
     return tracks, totals
 
 
+def nonempty_refusal(a, held):
+    """Why a 3D push must not go ahead into a job that already holds work, or
+    None. Prints what the job holds either way, so a dry run shows it too.
+
+    lidar3d only adds; it never removes what is there. On 2026-11-26 a push
+    into job 2620 landed 87 tracks on top of 646 the job already held, and
+    nothing said so until the read-back afterwards. Now a push into a job
+    holding anything stops before the model runs (and before any paid review),
+    unless --allow-nonempty-job says that is intended.
+    """
+    n = (len(held.get("tracks", [])), len(held.get("shapes", [])), len(held.get("tags", [])))
+    print("job %d already holds %d track(s), %d shape(s), %d tag(s)" % ((a.job,) + n),
+          file=sys.stderr)
+    if not any(n) or not a.push or a.dry_run or getattr(a, "allow_nonempty_job", False):
+        return None
+    return ("refusing to push into job %d: it already holds %d track(s), %d shape(s) and %d "
+            "tag(s), and this run only adds, so its tracks would sit on top of that work. "
+            "Look at the job first; pass --allow-nonempty-job to push anyway."
+            % ((a.job,) + n))
+
+
 def review_track(reviewer, info, part, cache, label):
     """Claude's verdict on one track, from the camera that sees the detected box
     in the middle of the track. {verdict, label, reason}; verdict "unreviewed"
@@ -4313,6 +4334,11 @@ def build_parser(reg, for_task=None):
                         "about $0.01 a track; the key comes from ANTHROPIC_API_KEY or a "
                         "prompt. Measured on job 2801 against 92 tracks judged by eye: 47 of "
                         "48 real ones called real, 23 of 30 wrong ones not real (camreview.py)")
+    g.add_argument("--allow-nonempty-job", action="store_true",
+                   help="lidar3d: push even though the job already holds tracks, shapes or "
+                        "tags. Without it such a push stops before the model runs, because "
+                        "lidar3d only adds and its tracks would sit on top of that work "
+                        "(job 2620, 2026-11-26: 87 tracks landed on 646)")
     return p
 
 
@@ -4394,6 +4420,10 @@ def main(argv=None):
         else:
             print("job %d is %s, which suits %s"
                   % (a.job, dim, spec["shape"]), file=sys.stderr)
+        if spec.get("dimension") == "3d":
+            why = nonempty_refusal(a, ck.get(a.host, "/api/jobs/%d/annotations" % a.job, token))
+            if why:
+                raise SystemExit(why)
         only = ([int(x) for x in a.clear_frames] if a.clear_frames else None)
         if a.clear and a.dry_run:
             print("DRY RUN: would delete this tool's unedited shapes already in "
