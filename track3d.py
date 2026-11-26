@@ -12,7 +12,8 @@ no pose, so the pose is estimated here by aligning each sweep with the one
 before (2D: x, y and yaw, on the points above the ground), and the boxes are
 linked in the frame of the sequence's first sweep, then put back.
 
-Everything here is pure numpy (scipy's KD-tree for the alignment).
+Everything here is numpy (scipy's KD-tree for the alignment, shapely for box
+overlaps).
 """
 import math
 
@@ -38,6 +39,15 @@ GATE = {"vehicle": 4.0, "two_wheels": 3.0, "pedestrian": 1.5, "barrier": 1.0}
 FIRST_GATE = {"vehicle": 8.0, "two_wheels": 4.0, "pedestrian": 1.5, "barrier": 1.0}
 FRAME_DT = 0.5          # seconds between frames, from the guideline
 MAX_GAP = 6             # missed frames a track survives (the guideline's 6 keyframes)
+# Two boxes of one GROUP in one sweep whose footprints overlap by more than
+# this (bird's-eye IoU) are one object, and only the higher-scoring box is
+# linked. CenterPoint removes duplicates within each of its heads, and car,
+# truck and bus are three different heads, so one van can come out as a car
+# AND a truck in the same sweep. MEASURED 2026-11-26 on job 2801: 126 car+truck
+# box pairs overlapping above 0.3, 28 of them with both boxes at 0.3 or more,
+# which is enough to start a second track. The tool then wrote 11 pairs of
+# tracks lying on top of each other (job 2852: 3 pairs).
+SAME_OBJECT_IOU = 0.3
 
 
 # --------------------------------------------------------------------------
@@ -196,6 +206,39 @@ def gate(t, group, k):
     return max(base, 0.5 * box0["size"][0]) * max(1, k - k0) ** 0.5
 
 
+def footprint_iou(a, b):
+    """Bird's-eye IoU of two boxes as lidar3d.detect returns them. Shapely
+    does the overlap."""
+    from shapely.geometry import Polygon
+
+    def poly(box):
+        (cx, cy), (l, w) = box["centre"][:2], box["size"][:2]
+        c, s = math.cos(box["yaw"]), math.sin(box["yaw"])
+        return Polygon([(cx + c * dx - s * dy, cy + s * dx + c * dy)
+                        for dx, dy in ((l / 2, w / 2), (-l / 2, w / 2),
+                                       (-l / 2, -w / 2), (l / 2, -w / 2))])
+    p, q = poly(a), poly(b)
+    inter = p.intersection(q).area
+    union = p.area + q.area - inter
+    return inter / union if union > 0 else 0.0
+
+
+def one_box_per_object(boxes, iou=SAME_OBJECT_IOU):
+    """The boxes of one sweep with same-object duplicates removed: highest
+    score first, a box is dropped when it overlaps a kept box of the same GROUP
+    by more than `iou`. Boxes outside GROUPS pass through. Order is kept."""
+    order = sorted(range(len(boxes)), key=lambda i: -boxes[i]["score"])
+    kept = []
+    for i in order:
+        group = GROUPS.get(boxes[i]["label"])
+        if group is not None and any(GROUPS.get(boxes[j]["label"]) == group
+                                     and footprint_iou(boxes[i], boxes[j]) > iou
+                                     for j in kept):
+            continue
+        kept.append(i)
+    return [boxes[i] for i in sorted(kept)]
+
+
 def link(frames, poses, start=0.3, floor=0.15, max_gap=MAX_GAP):
     """Tracks from per-frame boxes, as lists of (frame position, box) in order.
 
@@ -206,7 +249,8 @@ def link(frames, poses, start=0.3, floor=0.15, max_gap=MAX_GAP):
     and live tracks are paired closest first, each within the track's gate()
     of where it was predicted to be, and only within a GROUP. A track's speed
     comes from its own last two boxes, never from the detector. Boxes of
-    classes outside GROUPS are ignored.
+    classes outside GROUPS are ignored, and a sweep's same-object duplicates
+    are removed first (one_box_per_object).
     """
     tracks = []        # each: {"group", "items": [(k, box, (x, y) world, yaw world)], "last": k}
     for k, boxes in enumerate(frames):
@@ -218,9 +262,9 @@ def link(frames, poses, start=0.3, floor=0.15, max_gap=MAX_GAP):
         live = [t for t in tracks if not t.get("done")]
         cand = []
         here = []
-        for box in boxes:
+        for box in one_box_per_object([b for b in boxes if b["score"] >= floor]):
             group = GROUPS.get(box["label"])
-            if group is None or box["score"] < floor:
+            if group is None:
                 continue
             here.append((box, group, apply(T, box["centre"][:2])))
         pairs = []

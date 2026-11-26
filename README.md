@@ -293,12 +293,12 @@ Run `--tasks` for the live table. Status means:
 | `skeleton` | yolo11x-pose.pt | **pushed to a local CVAT and seen rendered**; 2 figures over 4 images, 71% of joints visible, 0 on a negative control |
 | `segmask` | same model as `seg` | **pushed to a local CVAT and decoded back by CVAT's own code**; 86 masks over 3 images, 15 classes |
 | `faceskel` | mediapipe face_landmarker | the week-2 face job's 7 region skeletons, 50 numbered points; the landmark behind each point measured against that job's own reference shapes, 6.9 px mean; 14 skeletons over 4 images, 0 on a negative control |
-| `lidar3d` | CenterPoint pillar 0.2 (nuScenes), checked by PointPillars FPN (nuScenes); both rebuilt in plain PyTorch | **3D point-cloud jobs**; 106 tracks over job 2801's 40 frames (111 before the second model), 94 tracks judged by eye on the LiDAR and the six cameras (see "lidar3d" below); the 111-track version was **pushed to job 2801 and read back**: 111 tracks, 914 tracked shapes |
+| `lidar3d` | CenterPoint pillar 0.2 (nuScenes), checked by PointPillars FPN (nuScenes); both rebuilt in plain PyTorch | **3D point-cloud jobs**; 95 tracks over job 2801's 40 frames (106 before same-object duplicates were removed, 111 before the second model), 94 tracks judged by eye on the LiDAR and the six cameras (see "lidar3d" below); the 111-track version was **pushed to job 2801 and read back**: 111 tracks, 914 tracked shapes |
 
 Nine tasks produce **shapes**; `tracking` and `lidar3d` produce **tracks**, which are a different
 array of the same payload. The offline regression is
 `seg 162 | drivable 3 | lane 8 | bbox 52 | face 2 | hand 4 | pose 2 | cuboid3d 4 | tracking 10 |
-skeleton 2 | segmask 87 | faceskel 14 | lidar3d 106`.
+skeleton 2 | segmask 87 | faceskel 14 | lidar3d 95`.
 A change in any of those numbers is something to investigate, not something to write down as
 the new expectation. `bbox` was 40 until 2026-11-22. Its default detector changed that day, for
 the reasons measured under "Boxes a second detector does not find", and the case now runs the
@@ -1137,6 +1137,18 @@ floors do not buy back what it misses either. On two whole frames it missed a st
 pedestrian at 26 m and two moving vehicles at 42-45 m, all found by the detector but scored
 under the floors, and in an unbiased sample the long low-scoring vehicle and pedestrian tracks
 were 5 wrong and 1 unclear.
+
+**One object, one track.** CenterPoint removes duplicate boxes only within each of its heads,
+and car, truck and bus sit in different heads, so one van can come out as a Car and a Truck in
+the same sweep. Each box then started its own track, and the job got two tracks on top of each
+other with different classes: 11 such pairs among job 2801's 106 tracks and 3 among job 2852's
+49. Now, before linking, two boxes of one group (vehicle, barrier, pedestrian, two wheels) in
+one sweep whose footprints overlap by more than 0.3 IoU count as one object, and only the
+higher-scoring box is linked (`track3d.SAME_OBJECT_IOU`). That leaves 1 pair on job 2801, a
+barrier split in time rather than a same-sweep duplicate, and none on job 2852. Two cars parked
+side by side barely overlap from above, so they stay two tracks. Every track judged real still
+has its boxes in a written track. The one that seemed to vanish had chained a parked car onto a
+row of other parked cars, and those cars are written as their own tracks.
 
 **A second model has to agree.** `pointpillars.py` runs PointPillars (FPN, also trained on
 nuScenes, from the same model zoo, rebuilt and checked the same way) on every sweep, and a

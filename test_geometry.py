@@ -8056,6 +8056,36 @@ class TrackerLinking(unittest.TestCase):
         world = np.array([w for _, _, w, _ in tracks[0]["items"]])
         np.testing.assert_allclose(world, [[3.0, 30.0]] * 5, atol=1e-9)
 
+    def test_a_van_seen_as_car_and_truck_in_every_sweep_is_one_track(self):
+        # CenterPoint's car and truck heads each keep their own box, so one van
+        # comes out twice in a sweep; before 2026-11-26 that was two tracks.
+        import track3d as T
+        frames = [[_box("car", 5.0, 10.0, score=0.6),
+                   _box("truck", 5.2, 10.1, score=0.45, size=(5.0, 2.0, 2.0), yaw=0.05)]] * 5
+        tracks = T.link(frames, self._still(5))
+        self.assertEqual(len(tracks), 1)
+        self.assertEqual([b["label"] for _, b, _, _ in tracks[0]["items"]], ["car"] * 5)
+
+    def test_two_cars_parked_side_by_side_stay_two_tracks(self):
+        import track3d as T
+        frames = [[_box("car", 0.0, 10.0), _box("car", 0.0, 12.1)]] * 4   # 1.9 m wide, 0.2 m apart
+        self.assertEqual(len(T.link(frames, self._still(4))), 2)
+
+    def test_one_box_per_object_keeps_the_best_box_in_each_group(self):
+        import track3d as T
+        car = _box("car", 0.0, 0.0, score=0.5)
+        truck = _box("truck", 0.3, 0.0, score=0.7)
+        walker = _box("pedestrian", 0.0, 0.0, score=0.9, size=(0.7, 0.7, 1.7))
+        cone = _box("traffic_cone", 0.0, 0.0, score=0.3, size=(0.4, 0.4, 0.8))
+        far = _box("car", 20.0, 0.0, score=0.4)
+        self.assertEqual(T.one_box_per_object([car, truck, walker, cone, far]),
+                         [truck, walker, cone, far])
+        self.assertAlmostEqual(T.footprint_iou(car, car), 1.0)
+        self.assertEqual(T.footprint_iou(car, far), 0.0)
+        # a quarter-turn box over the same centre overlaps 1.9*1.9 of the 4.5*1.9 sides
+        turned = dict(car, yaw=math.pi / 2)
+        self.assertAlmostEqual(T.footprint_iou(car, turned), 1.9 / (2 * 4.5 - 1.9), places=6)
+
     def test_groups_never_link_across(self):
         import track3d as T
         frames = [[_box("car", 0, 10), _box("pedestrian", 0, 10, size=(0.7, 0.7, 1.7))]] * 3

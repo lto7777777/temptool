@@ -87,8 +87,12 @@ CASES = {
     # 20), kept under their own names so the sequences can be found. 106 =
     # the 111 the score floors keep (69 vehicles, 37 barriers, 5 pedestrians,
     # the set the judged tracks came from) less the 5 the second model does not
-    # see (2026-11-25; 111 with --no-lidar-judge). README, "lidar3d".
-    "lidar3d": ("lidar2801", [], 106, 40),
+    # see (2026-11-25; 111 with --no-lidar-judge). 106 -> 95 on 2026-11-26 when
+    # a sweep's same-object boxes from different heads stopped starting second
+    # tracks (track3d.SAME_OBJECT_IOU): 11 pairs of tracks lying on top of each
+    # other became 1 (a barrier split, not a same-sweep duplicate), and every
+    # track judged real still has its boxes in a written track. README, "lidar3d".
+    "lidar3d": ("lidar2801", [], 95, 40),
 }
 
 # The point-cloud fitting is not a CVAT adapter and has no shape count, so it
