@@ -293,12 +293,12 @@ Run `--tasks` for the live table. Status means:
 | `skeleton` | yolo11x-pose.pt | **pushed to a local CVAT and seen rendered**; 2 figures over 4 images, 71% of joints visible, 0 on a negative control |
 | `segmask` | same model as `seg` | **pushed to a local CVAT and decoded back by CVAT's own code**; 86 masks over 3 images, 15 classes |
 | `faceskel` | mediapipe face_landmarker | the week-2 face job's 7 region skeletons, 50 numbered points; the landmark behind each point measured against that job's own reference shapes, 6.9 px mean; 14 skeletons over 4 images, 0 on a negative control |
-| `lidar3d` | CenterPoint pillar 0.2 (nuScenes), checked by PointPillars FPN (nuScenes); both rebuilt in plain PyTorch | **3D point-cloud jobs**; 95 tracks over job 2801's 40 frames (106 before same-object duplicates were removed, 111 before the second model), 94 tracks judged by eye on the LiDAR and the six cameras (see "lidar3d" below); the 111-track version was **pushed to job 2801 and read back**: 111 tracks, 914 tracked shapes |
+| `lidar3d` | CenterPoint pillar 0.2 (nuScenes), checked by PointPillars FPN (nuScenes); both rebuilt in plain PyTorch | **3D point-cloud jobs**; 78 tracks over job 2801's 40 frames with the single-sweep fine-tuned default (95 with the published weights, 106 before same-object duplicates were removed, 111 before the second model), 94 tracks judged by eye on the LiDAR and the six cameras (see "lidar3d" below); the 111-track version was **pushed to job 2801 and read back**: 111 tracks, 914 tracked shapes |
 
 Nine tasks produce **shapes**; `tracking` and `lidar3d` produce **tracks**, which are a different
 array of the same payload. The offline regression is
 `seg 162 | drivable 3 | lane 8 | bbox 52 | face 2 | hand 4 | pose 2 | cuboid3d 4 | tracking 10 |
-skeleton 2 | segmask 87 | faceskel 14 | lidar3d 95`.
+skeleton 2 | segmask 87 | faceskel 14 | lidar3d 78`.
 A change in any of those numbers is something to investigate, not something to write down as
 the new expectation. `bbox` was 40 until 2026-11-22. Its default detector changed that day, for
 the reasons measured under "Boxes a second detector does not find", and the case now runs the
@@ -1098,7 +1098,8 @@ python annotate.py --task lidar3d --images fixtures/lidar2801 --dry-run --stats
 The frames are cut into sequences by name (`G07-M1-A-000001.pcd` belongs to `G07-M1-A`), and
 within each one:
 
-1. `lidar3d.py` runs CenterPoint (pillar 0.2, trained on nuScenes) on every sweep.
+1. `lidar3d.py` runs CenterPoint (pillar 0.2, trained on nuScenes) on every sweep: by
+   default the checkpoint fine-tuned on single sweeps (see "Default weights" below).
    mmdetection3d cannot be installed on this Python, so the network is rebuilt from plain
    PyTorch layers named as in the checkpoint. The weights load with `strict=True` after their
    SHA-256 is checked, and the pickle is opened with `weights_only=True`.
@@ -1122,7 +1123,34 @@ any tracks, shapes or tags stops there, before a model runs or a review is paid 
 lidar3d only adds: on job 2620 a push once put 87 tracks on top of 646 that were already
 there. `--allow-nonempty-job` pushes anyway.
 
-**Measured on job 2801, the only data it has met.** 299 tracks linked, 111 written. 94 tracks
+**Default weights since 2026-11-30: fine-tuned on single sweeps.** A CVAT frame carries one
+LiDAR sweep, while the published checkpoint learned from ten. The default is now that
+checkpoint fine-tuned on one sweep per frame, using all 28,130 keyframes of nuScenes' official
+training scenes (`models/centerpoint_02pillar_1sweep_ft_nus_20261130-1119aa1e.pth`, pinned by
+SHA-256 like the published one). It was made locally with `cuboid3d_eval/training/cp_train.py`,
+so there is nothing to download. Like nuScenes itself it is non-commercial, and it must never go
+into a public repository (`models/` is git-ignored). Its score floors are the published ones
+raised by 0.10: vehicle 0.60, barrier 0.55, pedestrian 0.65 (`track3d.MIN_SCORE`). They were
+chosen on 75 nuScenes validation scenes and checked on 75 others, through this tool:
+
+| measured on 75 held-out nuScenes scenes | published, its floors | fine-tuned, its floors |
+|---|---|---|
+| correction cost (0.3 delete + 1 add + 0.5 edit) | 39,698 | 36,986 (-6.8%) |
+| phantom boxes / missed objects / wrong boxes | 28,056 / 16,706 / 29,150 | 18,861 / 17,291 / 28,073 |
+| overlapping track pairs | 219 | 138 |
+| detector mAP, one sweep | 0.339 | 0.448 |
+
+On the course's own job 2801 the fine-tuned default writes 78 tracks where the published weights
+write 95: 23 barriers instead of 34, 39 cars instead of 44. Of the tracks judged by eye, 7 real
+ones are no longer written (5 barriers, a trailer and a car) and 1 real car is newly written.
+That job cannot show the drop in phantoms, because the published floors were fitted to it. On
+job 2852 the two write 45 and 46 tracks. So the trade is fewer phantom boxes for some missed
+barriers. To run the published weights, with their own floors (`track3d.MIN_SCORE_PUBLISHED`),
+pass `--model models/centerpoint_02pillar_second_secfpn_circlenms_4x8_cyclic_20e_nus_20220811_031844-191a3822.pth`.
+Where the fine-tuned file is missing, the tool falls back to the published one by itself and
+says so. Full numbers: `cuboid3d_eval/training/N1-01A_results.md`.
+
+**Measured on job 2801 with the published weights.** 299 tracks linked, 111 written. 94 tracks
 were judged by eye on a top view, a side view and the camera picture that sees them:
 
 | group | written | judged | real | could not be called |

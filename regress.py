@@ -92,7 +92,13 @@ CASES = {
     # tracks (track3d.SAME_OBJECT_IOU): 11 pairs of tracks lying on top of each
     # other became 1 (a barrier split, not a same-sweep duplicate), and every
     # track judged real still has its boxes in a written track. README, "lidar3d".
-    "lidar3d": ("lidar2801", [], 95, 40),
+    # 95 -> 78 on 2026-11-30 when the default became the single-sweep fine-tuned
+    # weights with their floors (lidar3d.WEIGHTS_FT, track3d.MIN_SCORE), investigated
+    # with cuboid3d_eval/course_check.py: barriers 34 -> 23, cars 44 -> 39, trailers
+    # 6 -> 5. Of the tracks judged by eye, 7 real ones are no longer written (5
+    # barriers, a trailer, a car) and 1 real car is newly written; the published
+    # weights, run the same way, still give exactly 95.
+    "lidar3d": ("lidar2801", [], 78, 40),
 }
 
 # The point-cloud fitting is not a CVAT adapter and has no shape count, so it

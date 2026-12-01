@@ -7929,10 +7929,40 @@ class LidarInput(unittest.TestCase):
                 fh.write(b"not a checkpoint")
             with self.assertRaises(SystemExit) as e:
                 lidar3d.load_model(p)
-            self.assertIn("not the published checkpoint", str(e.exception))
+            self.assertIn("not a known checkpoint", str(e.exception))
             with self.assertRaises(SystemExit) as e:
                 lidar3d.load_model(os.path.join(d, "missing.pth"))
             self.assertIn("24.2 MB", str(e.exception))
+            with self.assertRaises(SystemExit) as e:          # the fine-tuned file has no URL
+                lidar3d.load_model(os.path.join(d, lidar3d.WEIGHTS_FT))
+            self.assertIn("cannot be downloaded", str(e.exception))
+
+    def test_a_missing_fine_tune_falls_back_to_the_published_file(self):
+        import os
+        import tempfile
+        import lidar3d
+        with tempfile.TemporaryDirectory() as d:
+            ft, pub = os.path.join(d, lidar3d.WEIGHTS_FT), os.path.join(d, lidar3d.WEIGHTS)
+            self.assertEqual(lidar3d.choose_weights(ft), (ft, None))      # neither there: load_model says why
+            open(pub, "wb").close()
+            path, note = lidar3d.choose_weights(ft)
+            self.assertEqual(path, pub)
+            self.assertIn("published", note)
+            open(ft, "wb").close()
+            self.assertEqual(lidar3d.choose_weights(ft), (ft, None))      # there: used as given
+            other = os.path.join(d, "other.pth")
+            self.assertEqual(lidar3d.choose_weights(other), (other, None))
+        self.assertEqual(set(lidar3d.PINNED), {lidar3d.WEIGHTS_SHA256, lidar3d.WEIGHTS_FT_SHA256})
+
+    def test_each_set_of_weights_gets_its_own_floors(self):
+        import lidar3d
+        import track3d as T
+        self.assertEqual(T.floors_for(lidar3d.WEIGHTS_SHA256), T.MIN_SCORE_PUBLISHED)
+        self.assertEqual(T.floors_for(lidar3d.WEIGHTS_FT_SHA256), T.MIN_SCORE)
+        self.assertEqual(T.floors_for(None), T.MIN_SCORE)                 # a model without the tag
+        floors = T.floors_for(None)
+        floors["vehicle"] = 0.99                                          # a copy, not the constant
+        self.assertEqual(T.MIN_SCORE["vehicle"], 0.60)
 
 
 class LidarCheckpoint(unittest.TestCase):
@@ -7956,6 +7986,26 @@ class LidarCheckpoint(unittest.TestCase):
         self.assertEqual(best["label"], "car")
         self.assertLess(math.hypot(best["centre"][0] + 0.12, best["centre"][1] + 8.57), 0.05)
         self.assertAlmostEqual(best["score"], 0.821, delta=0.03)
+
+    def test_the_fine_tuned_weights_find_the_same_car(self):
+        # Measured 2026-11-30 with the single-sweep fine-tune: car, score 0.818,
+        # centre (-0.14, -8.58), 0.025 m from the published model's box.
+        import os
+        import lidar3d
+        here = os.path.dirname(os.path.abspath(an.__file__))
+        w = os.path.join(here, "models", lidar3d.WEIGHTS_FT)
+        f = os.path.join(here, "fixtures", "lidar2801", "G07-M1-A-000001.pcd")
+        if not (os.path.exists(w) and os.path.exists(f)):
+            self.skipTest("no fine-tuned checkpoint or no lidar2801 fixture here")
+        with open(f, "rb") as fh:
+            cloud = lidar3d.read_pcd(fh.read())
+        model = lidar3d.load_model(w, "cpu")
+        self.assertEqual(model.weights_sha256, lidar3d.WEIGHTS_FT_SHA256)
+        boxes = lidar3d.detect(model, cloud, "cpu")
+        best = min(boxes, key=lambda b: math.hypot(b["centre"][0] + 0.14, b["centre"][1] + 8.58))
+        self.assertEqual(best["label"], "car")
+        self.assertLess(math.hypot(best["centre"][0] + 0.14, best["centre"][1] + 8.58), 0.05)
+        self.assertAlmostEqual(best["score"], 0.818, delta=0.03)
 
 
 class TrackerMotion(unittest.TestCase):
@@ -8248,10 +8298,14 @@ class TrackerSelection(unittest.TestCase):
         self.assertEqual([[f["index"] for f in fs] for _, fs in gap], [[0, 1], [3]])
 
     def test_the_defaults_are_the_measured_ones(self):
-        # Changing one of these changes what was judged; re-judge before editing.
+        # Changing one of these changes what was measured; re-measure before editing.
+        # MIN_SCORE: the fine-tuned weights, chosen on nuScenes val (2026-11-30).
+        # MIN_SCORE_PUBLISHED: the published weights, judged by eye on job 2801.
         import track3d as T
-        self.assertEqual(T.MIN_SCORE, {"vehicle": 0.50, "barrier": 0.45, "pedestrian": 0.55,
+        self.assertEqual(T.MIN_SCORE, {"vehicle": 0.60, "barrier": 0.55, "pedestrian": 0.65,
                                        "two_wheels": None})
+        self.assertEqual(T.MIN_SCORE_PUBLISHED, {"vehicle": 0.50, "barrier": 0.45, "pedestrian": 0.55,
+                                                 "two_wheels": None})
         self.assertEqual(T.RANGE, {"vehicle": 50.0, "two_wheels": 40.0, "pedestrian": 40.0,
                                    "barrier": 30.0})
         self.assertEqual(T.MIN_BOXES, 3)
@@ -8518,7 +8572,7 @@ class LidarAdapter(unittest.TestCase):
         import io
         got = an.lidar_min_score("vehicle=0.6, two_wheels=0.5,barrier=off")
         self.assertEqual(got, {"vehicle": 0.6, "two_wheels": 0.5, "barrier": None,
-                               "pedestrian": 0.55})
+                               "pedestrian": 0.65})
         self.assertEqual(an.lidar_min_score(""), dict(__import__("track3d").MIN_SCORE))
         for bad in ("cars=0.5", "vehicle", "vehicle=x", "vehicle=1.5"):
             with self.assertRaises(ValueError):

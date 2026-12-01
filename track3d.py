@@ -445,15 +445,31 @@ LABELS = {"car": "Car", "truck": "Truck", "bus": "Bus", "trailer": "Trailer",
 # guideline's vehicles to 50 m, vulnerable road users to 40 m, barriers to 30 m.
 RANGE = {"vehicle": 50.0, "two_wheels": 40.0, "pedestrian": 40.0, "barrier": 30.0}
 # The best box score a track needs to be written, per group; None leaves the
-# group out. MEASURED on job 2801, 2026-11-23, by judging 94 tracks by eye on
-# the LiDAR and the six camera pictures. Of the tracks this keeps: vehicles 20
-# real of 28 judged (83% of the 24 that could be called), barriers 19 of 21,
-# pedestrians 3 of 5 (the other 2 could not be called). Two_wheels is off
-# because 0 of the 10 judged at any score were two-wheelers: survey tripods,
-# poles, a car's rear, a parked Jeep. A lower score is not the cure for what
-# this misses: the long low-scoring vehicle and pedestrian tracks of the
-# unbiased sample were 5 wrong and 1 unclear.
-MIN_SCORE = {"vehicle": 0.50, "barrier": 0.45, "pedestrian": 0.55, "two_wheels": None}
+# group out. These are for the single-sweep fine-tuned weights, the default
+# since 2026-11-30 (lidar3d.WEIGHTS_FT): the published floors below raised by
+# 0.10, chosen by correction cost on the calibration half of nuScenes val (75
+# scenes; the cost rose on both sides of +0.10) and checked on the other 75.
+# Against the published weights at their floors: cost -6.8%, phantom boxes
+# -33%, missed objects +3.5% (cuboid3d_eval/training/N1-01A_results.md).
+MIN_SCORE = {"vehicle": 0.60, "barrier": 0.55, "pedestrian": 0.65, "two_wheels": None}
+# The floors for the published weights (lidar3d.WEIGHTS), used when those load.
+# MEASURED on job 2801, 2026-11-23, by judging 94 tracks by eye on the LiDAR and
+# the six camera pictures. Of the tracks this keeps: vehicles 20 real of 28
+# judged (83% of the 24 that could be called), barriers 19 of 21, pedestrians
+# 3 of 5 (the other 2 could not be called). Two_wheels is off because 0 of the
+# 10 judged at any score were two-wheelers: survey tripods, poles, a car's rear,
+# a parked Jeep. A lower score is not the cure for what this misses: the long
+# low-scoring vehicle and pedestrian tracks of the unbiased sample were 5 wrong
+# and 1 unclear.
+MIN_SCORE_PUBLISHED = {"vehicle": 0.50, "barrier": 0.45, "pedestrian": 0.55, "two_wheels": None}
+
+
+def floors_for(weights_sha256):
+    """The score floors made for the weights that loaded: MIN_SCORE_PUBLISHED
+    for the published checkpoint, MIN_SCORE for anything else (the fine-tuned
+    default). Pure."""
+    import lidar3d
+    return dict(MIN_SCORE_PUBLISHED if weights_sha256 == lidar3d.WEIGHTS_SHA256 else MIN_SCORE)
 # A vehicle track needs this many boxes unless it starts on its scene's first
 # frame or ends on its last, where a real one can be cut short. MEASURED on the
 # same judgments: the six mid-scene vehicle tracks with 2 boxes held no real

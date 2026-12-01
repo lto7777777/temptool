@@ -3379,20 +3379,26 @@ def adapter_lidar3d(frames, label_map, a):
     track per stretch within the guideline's range, a cuboid on every frame
     (gaps filled), size locked, closed with an outside shape where it ends.
 
-    What was measured on job 2801, the only data this has met: see
-    track3d.MIN_SCORE. What it does not do: mark occlusion (a gap-filled box
+    The score floors come with the weights that load (track3d.floors_for):
+    chosen on nuScenes val for the fine-tuned default, measured on job 2801 for
+    the published checkpoint. What it does not do: mark occlusion (a gap-filled box
     may be a missed detection as easily as a hidden object, so none is
     marked; the run counts them), pre-annotate Two_wheels, or tell a pickup
     from a car (the run counts the long cars).
     """
     import torch
-    floors = getattr(a, "lidar_min_score", None) or track3d.MIN_SCORE
     min_boxes = getattr(a, "lidar_min_boxes", track3d.MIN_BOXES)
     total = getattr(a, "total_frames", None) or (max(f["index"] for f in frames) + 1
                                                  if frames else 0)
     wanted = {w.lower() for w in a.wanted} if getattr(a, "wanted", None) else None
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    model = lidar3d.load_model(beside_script(a.model), dev)
+    path, note = lidar3d.choose_weights(beside_script(a.model))
+    if note:
+        print(note, file=sys.stderr)
+    model = lidar3d.load_model(path, dev)
+    # The floors made for the weights that loaded, unless --lidar-min-score set them.
+    floors = (getattr(a, "lidar_min_score", None)
+              or track3d.floors_for(getattr(model, "weights_sha256", None)))
     # The second opinion (track3d.CONFIRM says what was measured). Off with
     # --no-lidar-judge, which is the run as it was before 2026-11-25.
     judge = None
@@ -4312,10 +4318,12 @@ def build_parser(reg, for_task=None):
                    metavar="LIST",
                    help="lidar3d: the best box score a track needs to be written, "
                         "per group, as GROUP=SCORE pairs; the groups not named keep "
-                        "their default, and off leaves a group out. Default "
-                        "vehicle=0.5,barrier=0.45,pedestrian=0.55,two_wheels=off, "
-                        "measured on job 2801 by judging 94 tracks by eye "
-                        "(track3d.MIN_SCORE says what was found)")
+                        "their default, and off leaves a group out. Default, for the "
+                        "fine-tuned weights: vehicle=0.6,barrier=0.55,pedestrian=0.65,"
+                        "two_wheels=off, chosen on nuScenes val (track3d.MIN_SCORE). The "
+                        "published weights get their own floors, measured on job 2801 "
+                        "(track3d.MIN_SCORE_PUBLISHED); pairs given here change the "
+                        "fine-tuned defaults")
     g.add_argument("--lidar-min-boxes", type=int, default=track3d.MIN_BOXES,
                    metavar="N",
                    help="lidar3d: a vehicle track needs N boxes unless it starts on "
