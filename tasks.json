@@ -201,10 +201,11 @@
       "dimension": "3d",
       "kind": "tracks",
       "taxonomy": "course_3d_guideline (nuScenes classes mapped to its 8 labels)",
-      "default_model": "models/centerpoint_02pillar_1sweep_ft_nus_20261130-1119aa1e.pth",
+      "default_model": "models/centerpoint_02pillar_1sweep_ftsw_nus_20261201-c3bbccf5.pth",
       "judges": ["models/hv_pointpillars_fpn_sbn-all_4x8_2x_nus-3d_20210826_104936-fca299c1.pth"],
       "alternatives": [
-        "models/centerpoint_02pillar_second_secfpn_circlenms_4x8_cyclic_20e_nus_20220811_031844-191a3822.pth (the published checkpoint the default was fine-tuned from, trained on ten sweeps; used automatically, with its own score floors, when the fine-tuned file is missing)",
+        "models/centerpoint_02pillar_1sweep_ft_nus_20261130-1119aa1e.pth (the default before 2026-12-01: the same checkpoint fine-tuned on single-sweep keyframes alone; pinned, same score floors, used automatically when the default file is missing)",
+        "models/centerpoint_02pillar_second_secfpn_circlenms_4x8_cyclic_20e_nus_20220811_031844-191a3822.pth (the published checkpoint both fine-tunes start from, trained on ten sweeps; used automatically, with its own score floors, when neither fine-tuned file is there)",
         "CenterPoint voxel 0.1 / 0.075 checkpoints from the same mmdetection3d model zoo (stronger as published, but they need sparse 3D convolution, which plain PyTorch does not have)",
         "AutowareFoundation/lidar_centerpoint (ONNX, LiDAR input; not tried)"
       ],

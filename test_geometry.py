@@ -7933,32 +7933,42 @@ class LidarInput(unittest.TestCase):
             with self.assertRaises(SystemExit) as e:
                 lidar3d.load_model(os.path.join(d, "missing.pth"))
             self.assertIn("24.2 MB", str(e.exception))
-            with self.assertRaises(SystemExit) as e:          # the fine-tuned file has no URL
-                lidar3d.load_model(os.path.join(d, lidar3d.WEIGHTS_FT))
-            self.assertIn("cannot be downloaded", str(e.exception))
+            for name in (lidar3d.WEIGHTS_FT, lidar3d.WEIGHTS_FT_PREV):   # the fine-tuned files have no URL
+                with self.assertRaises(SystemExit) as e:
+                    lidar3d.load_model(os.path.join(d, name))
+                self.assertIn("cannot be downloaded", str(e.exception))
 
-    def test_a_missing_fine_tune_falls_back_to_the_published_file(self):
+    def test_a_missing_fine_tune_falls_back_to_an_earlier_file(self):
         import os
         import tempfile
         import lidar3d
         with tempfile.TemporaryDirectory() as d:
             ft, pub = os.path.join(d, lidar3d.WEIGHTS_FT), os.path.join(d, lidar3d.WEIGHTS)
-            self.assertEqual(lidar3d.choose_weights(ft), (ft, None))      # neither there: load_model says why
+            prev = os.path.join(d, lidar3d.WEIGHTS_FT_PREV)
+            self.assertEqual(lidar3d.choose_weights(ft), (ft, None))      # none there: load_model says why
             open(pub, "wb").close()
             path, note = lidar3d.choose_weights(ft)
             self.assertEqual(path, pub)
             self.assertIn("published", note)
+            open(prev, "wb").close()                                      # the earlier fine-tune comes first
+            path, note = lidar3d.choose_weights(ft)
+            self.assertEqual(path, prev)
+            self.assertIn("earlier fine-tuned", note)
             open(ft, "wb").close()
             self.assertEqual(lidar3d.choose_weights(ft), (ft, None))      # there: used as given
             other = os.path.join(d, "other.pth")
             self.assertEqual(lidar3d.choose_weights(other), (other, None))
-        self.assertEqual(set(lidar3d.PINNED), {lidar3d.WEIGHTS_SHA256, lidar3d.WEIGHTS_FT_SHA256})
+        self.assertEqual(set(lidar3d.PINNED), {lidar3d.WEIGHTS_SHA256, lidar3d.WEIGHTS_FT_SHA256,
+                                               lidar3d.WEIGHTS_FT_PREV_SHA256})
+        # The fallback starts only from the registry's default, so both must name the same file.
+        self.assertEqual(os.path.basename(an.load_registry()["lidar3d"]["default_model"]), lidar3d.WEIGHTS_FT)
 
     def test_each_set_of_weights_gets_its_own_floors(self):
         import lidar3d
         import track3d as T
         self.assertEqual(T.floors_for(lidar3d.WEIGHTS_SHA256), T.MIN_SCORE_PUBLISHED)
         self.assertEqual(T.floors_for(lidar3d.WEIGHTS_FT_SHA256), T.MIN_SCORE)
+        self.assertEqual(T.floors_for(lidar3d.WEIGHTS_FT_PREV_SHA256), T.MIN_SCORE)
         self.assertEqual(T.floors_for(None), T.MIN_SCORE)                 # a model without the tag
         floors = T.floors_for(None)
         floors["vehicle"] = 0.99                                          # a copy, not the constant
@@ -7987,25 +7997,36 @@ class LidarCheckpoint(unittest.TestCase):
         self.assertLess(math.hypot(best["centre"][0] + 0.12, best["centre"][1] + 8.57), 0.05)
         self.assertAlmostEqual(best["score"], 0.821, delta=0.03)
 
-    def test_the_fine_tuned_weights_find_the_same_car(self):
-        # Measured 2026-11-30 with the single-sweep fine-tune: car, score 0.818,
-        # centre (-0.14, -8.58), 0.025 m from the published model's box.
+    def find_the_car(self, name, sha, centre, score):
         import os
         import lidar3d
         here = os.path.dirname(os.path.abspath(an.__file__))
-        w = os.path.join(here, "models", lidar3d.WEIGHTS_FT)
+        w = os.path.join(here, "models", name)
         f = os.path.join(here, "fixtures", "lidar2801", "G07-M1-A-000001.pcd")
         if not (os.path.exists(w) and os.path.exists(f)):
-            self.skipTest("no fine-tuned checkpoint or no lidar2801 fixture here")
+            self.skipTest("no %s or no lidar2801 fixture here" % name)
         with open(f, "rb") as fh:
             cloud = lidar3d.read_pcd(fh.read())
         model = lidar3d.load_model(w, "cpu")
-        self.assertEqual(model.weights_sha256, lidar3d.WEIGHTS_FT_SHA256)
+        self.assertEqual(model.weights_sha256, sha)
         boxes = lidar3d.detect(model, cloud, "cpu")
-        best = min(boxes, key=lambda b: math.hypot(b["centre"][0] + 0.14, b["centre"][1] + 8.58))
+        best = min(boxes, key=lambda b: math.hypot(b["centre"][0] - centre[0], b["centre"][1] - centre[1]))
         self.assertEqual(best["label"], "car")
-        self.assertLess(math.hypot(best["centre"][0] + 0.14, best["centre"][1] + 8.58), 0.05)
-        self.assertAlmostEqual(best["score"], 0.818, delta=0.03)
+        self.assertLess(math.hypot(best["centre"][0] - centre[0], best["centre"][1] - centre[1]), 0.05)
+        self.assertAlmostEqual(best["score"], score, delta=0.03)
+
+    def test_the_fine_tuned_weights_find_the_same_car(self):
+        # Measured 2026-12-01 with the default, fine-tuned on keyframes and the
+        # sweeps between them: car, score 0.823, centre (-0.16, -8.57), 0.024 m
+        # from the keyframe-only fine-tune's box.
+        import lidar3d
+        self.find_the_car(lidar3d.WEIGHTS_FT, lidar3d.WEIGHTS_FT_SHA256, (-0.16, -8.57), 0.823)
+
+    def test_the_earlier_fine_tune_still_finds_it(self):
+        # The fallback (lidar3d.WEIGHTS_FT_PREV), measured 2026-11-30: car, score
+        # 0.818, centre (-0.14, -8.58), 0.025 m from the published model's box.
+        import lidar3d
+        self.find_the_car(lidar3d.WEIGHTS_FT_PREV, lidar3d.WEIGHTS_FT_PREV_SHA256, (-0.14, -8.58), 0.818)
 
 
 class TrackerMotion(unittest.TestCase):

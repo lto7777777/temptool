@@ -445,12 +445,14 @@ LABELS = {"car": "Car", "truck": "Truck", "bus": "Bus", "trailer": "Trailer",
 # guideline's vehicles to 50 m, vulnerable road users to 40 m, barriers to 30 m.
 RANGE = {"vehicle": 50.0, "two_wheels": 40.0, "pedestrian": 40.0, "barrier": 30.0}
 # The best box score a track needs to be written, per group; None leaves the
-# group out. These are for the single-sweep fine-tuned weights, the default
-# since 2026-11-30 (lidar3d.WEIGHTS_FT): the published floors below raised by
-# 0.10, chosen by correction cost on the calibration half of nuScenes val (75
-# scenes; the cost rose on both sides of +0.10) and checked on the other 75.
-# Against the published weights at their floors: cost -6.8%, phantom boxes
-# -33%, missed objects +3.5% (cuboid3d_eval/training/N1-01A_results.md).
+# group out. These are for the single-sweep fine-tuned weights (lidar3d.WEIGHTS_FT,
+# the default since 2026-12-01, and WEIGHTS_FT_PREV before it): the published
+# floors below raised by 0.10, chosen by correction cost on the calibration half
+# of nuScenes val (75 scenes; for both sets of weights the cost rose on both
+# sides of +0.10) and checked on the other 75. Against the published weights at
+# their floors: cost -8.4%, phantom boxes -38%, missed objects +2.3% for the
+# default (-6.8%, -33%, +3.5% for the earlier one;
+# cuboid3d_eval/training/N1-01A_results.md).
 MIN_SCORE = {"vehicle": 0.60, "barrier": 0.55, "pedestrian": 0.65, "two_wheels": None}
 # The floors for the published weights (lidar3d.WEIGHTS), used when those load.
 # MEASURED on job 2801, 2026-11-23, by judging 94 tracks by eye on the LiDAR and

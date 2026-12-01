@@ -11,14 +11,18 @@ pre-annotation there is, so this module runs one:
             48.70 mAP / 59.62 NDS as published (with 10 sweeps)
     data    trained on nuScenes, whose licence is non-commercial
 
-Since 2026-11-30 the default is that checkpoint fine-tuned on ONE sweep, which is
-what a CVAT frame carries (the published model learned from ten): file
-centerpoint_02pillar_1sweep_ft_nus_20261130-1119aa1e.pth, 24,105,206 bytes, made
+Since 2026-12-01 the default is that checkpoint fine-tuned on ONE sweep, which is
+what a CVAT frame carries (the published model learned from ten), on nuScenes'
+keyframes plus the sweeps recorded between them, labelled by interpolating the
+boxes of objects annotated on both neighbouring keyframes: file
+centerpoint_02pillar_1sweep_ftsw_nus_20261201-c3bbccf5.pth, 24,107,454 bytes, made
 locally by cuboid3d_eval/training/cp_train.py, so it cannot be downloaded. On the
-held-out half of nuScenes val, one sweep, mAP went from 0.339 to 0.448, and through
-this tool the correction cost fell 6.8% (cuboid3d_eval/training/N1-01A_results.md).
-It is derived from nuScenes data and carries the same non-commercial licence. Where
-it is missing, the published file is used instead (choose_weights).
+held-out half of nuScenes val, one sweep, mAP went from 0.339 to 0.462, and through
+this tool the correction cost fell 8.4% (cuboid3d_eval/training/N1-01A_results.md).
+The default before it, fine-tuned on the keyframes alone (mAP 0.448, cost -6.8%),
+is kept as WEIGHTS_FT_PREV. Both are derived from nuScenes data and carry the same
+non-commercial licence. Where the default is missing, the earlier fine-tune or else
+the published file is used instead (choose_weights).
 
 mmdetection3d itself is not installed and cannot be on this Python (its CUDA
 operators have no build for it), so the network is rebuilt here from plain
@@ -51,12 +55,19 @@ WEIGHTS = ("centerpoint_02pillar_second_secfpn_circlenms_4x8_cyclic_20e_nus_"
 WEIGHTS_SHA256 = "191a38226d2ce990f26cc3f78c454310cc562d81d29e86d8ca8fa39c0a44215d"
 WEIGHTS_URL = ("https://download.openmmlab.com/mmdetection3d/v1.0.0_models/centerpoint/"
                "centerpoint_02pillar_second_secfpn_circlenms_4x8_cyclic_20e_nus/" + WEIGHTS)
-# The default since 2026-11-30 (see the module docstring): the published
-# checkpoint fine-tuned on single sweeps. Made here, so there is no URL for it.
-WEIGHTS_FT = "centerpoint_02pillar_1sweep_ft_nus_20261130-1119aa1e.pth"
-WEIGHTS_FT_SHA256 = "1119aa1ecc257a269af13f8dfe3a2ef746c38dccb8644074a8e1a0d8b6ed1ac5"
+# The default since 2026-12-01 (see the module docstring): the published
+# checkpoint fine-tuned on single sweeps, keyframes and the sweeps between them.
+# Made here, so there is no URL for it.
+WEIGHTS_FT = "centerpoint_02pillar_1sweep_ftsw_nus_20261201-c3bbccf5.pth"
+WEIGHTS_FT_SHA256 = "c3bbccf51f84859d67d301e8a4c9b3830b519fd6d1f42f54d1127b8c0473519c"
+# The default from 2026-11-30 to 2026-12-01, fine-tuned on the keyframes alone.
+# Kept as the fallback: same score floors, and choose_weights takes it where
+# WEIGHTS_FT is missing.
+WEIGHTS_FT_PREV = "centerpoint_02pillar_1sweep_ft_nus_20261130-1119aa1e.pth"
+WEIGHTS_FT_PREV_SHA256 = "1119aa1ecc257a269af13f8dfe3a2ef746c38dccb8644074a8e1a0d8b6ed1ac5"
 # Every file load_model accepts, by SHA-256.
-PINNED = {WEIGHTS_SHA256: WEIGHTS, WEIGHTS_FT_SHA256: WEIGHTS_FT}
+PINNED = {WEIGHTS_SHA256: WEIGHTS, WEIGHTS_FT_SHA256: WEIGHTS_FT,
+          WEIGHTS_FT_PREV_SHA256: WEIGHTS_FT_PREV}
 
 # From the model's config (centerpoint_pillar02_second_secfpn_nus.py and the
 # 8xb4-cyclic-20e_nus-3d config it is built on).
@@ -333,15 +344,17 @@ def choose_weights(path):
     """The file to load for `path`, and a note when it is another one.
 
     The fine-tuned default (WEIGHTS_FT) is made locally and cannot be fetched,
-    so where it is missing and the published checkpoint sits in the same folder,
-    that one is used instead and the note says so. Any other path comes back
-    unchanged, and load_model refuses what is wrong with it."""
+    so where it is missing, the first of the earlier fine-tune (WEIGHTS_FT_PREV)
+    and the published checkpoint that sits in the same folder is used instead,
+    and the note says so. Any other path comes back unchanged, and load_model
+    refuses what is wrong with it."""
     if os.path.basename(path) == WEIGHTS_FT and not os.path.exists(path):
-        alt = os.path.join(os.path.dirname(path), WEIGHTS)
-        if os.path.exists(alt):
-            return alt, ("%s is not in %s (it is made locally, not downloaded); using the "
-                         "published %s and its score floors"
-                         % (WEIGHTS_FT, os.path.dirname(path) or ".", WEIGHTS))
+        folder = os.path.dirname(path)
+        for name, what in ((WEIGHTS_FT_PREV, "earlier fine-tuned"), (WEIGHTS, "published")):
+            alt = os.path.join(folder, name)
+            if os.path.exists(alt):
+                return alt, ("%s is not in %s (it is made locally, not downloaded); using the "
+                             "%s %s and its score floors" % (WEIGHTS_FT, folder or ".", what, name))
     return path, None
 
 
@@ -349,14 +362,14 @@ def load_model(path, device="cpu"):
     """The network with the checkpoint's weights, in eval mode.
 
     Refuses a file whose SHA-256 is not in PINNED (the published checkpoint and
-    its single-sweep fine-tune), and opens the pickle with weights_only=True so
-    nothing in it can run. The model carries the file's SHA-256 as
+    its two single-sweep fine-tunes), and opens the pickle with weights_only=True
+    so nothing in it can run. The model carries the file's SHA-256 as
     weights_sha256, so the caller can use the score floors made for it
     (track3d.floors_for).
     """
     import torch
     if not os.path.exists(path):
-        if os.path.basename(path) == WEIGHTS_FT:
+        if os.path.basename(path) in (WEIGHTS_FT, WEIGHTS_FT_PREV):
             raise SystemExit("no LiDAR detector weights at %s. That file is made locally by "
                              "cuboid3d_eval/training/cp_train.py and cannot be downloaded; run "
                              "with --model models/%s for the published checkpoint (%s, 24.2 MB)."
@@ -366,8 +379,9 @@ def load_model(path, device="cpu"):
     digest = sha256_of(path)
     if digest not in PINNED:
         raise SystemExit("%s is not a known checkpoint (SHA-256 %s; expected the published "
-                         "%s or the fine-tuned %s)"
-                         % (path, digest, WEIGHTS_SHA256, WEIGHTS_FT_SHA256))
+                         "%s or a fine-tuned %s or %s)"
+                         % (path, digest, WEIGHTS_SHA256, WEIGHTS_FT_SHA256,
+                            WEIGHTS_FT_PREV_SHA256))
     ck = torch.load(path, map_location="cpu", weights_only=True)
     model = build_model()
     model.load_state_dict(ck["state_dict"], strict=True)

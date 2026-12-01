@@ -98,7 +98,13 @@ CASES = {
     # 6 -> 5. Of the tracks judged by eye, 7 real ones are no longer written (5
     # barriers, a trailer, a car) and 1 real car is newly written; the published
     # weights, run the same way, still give exactly 95.
-    "lidar3d": ("lidar2801", [], 78, 40),
+    # 78 -> 73 on 2026-12-01 when the default became the weights fine-tuned on
+    # keyframes and the sweeps between them (lidar3d.WEIGHTS_FT, same floors):
+    # barriers 23 -> 22, cars 39 -> 37, trucks 4 -> 2, overlapping pairs 1 -> 0.
+    # Of the tracks judged by eye, 1 unclear car is no longer written and 1 real
+    # trailer is newly written (cuboid3d_eval/out/course_check_sweeps.json); the
+    # earlier fine-tune (lidar3d.WEIGHTS_FT_PREV) still gives 78.
+    "lidar3d": ("lidar2801", [], 73, 40),
 }
 
 # The point-cloud fitting is not a CVAT adapter and has no shape count, so it
