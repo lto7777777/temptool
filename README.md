@@ -90,8 +90,10 @@ It overrides `--push` and `--clear` rather than combining with them, so a dry ru
 change the server. A test reads `main()` and fails if either write path is ever moved
 outside that guard.
 
-**Shapes are written `source=manual`.** The jobs are samples that students learn from, so
-the canvas should not tag every object "(AUTO)". `--source auto` brings the tag back. A
+**Shapes are written `source=manual`, except lidar3d's.** The jobs are samples that students
+learn from, so the canvas should not tag every object "(AUTO)". `lidar3d` is the exception:
+it is the N1-01A pre-label, a model's draft that a person corrects, so its tracks go out as
+`source=auto` and show the tag. `--source` overrides the default either way. A
 manual shape looks the same as hand work, so the tool can't use the source to find its
 own shapes. Instead, each push records the ids of the shapes it created, with a hash of
 how each one looked, in `ledger/<host>_job<N>.json`. The file holds ids, frame numbers

@@ -4046,12 +4046,29 @@ class ManualSourceAndLedger(unittest.TestCase):
 
     def test_the_cli_pushes_manual_by_default_and_wires_the_ledger(self):
         src = open(an.__file__, encoding="utf-8").read()
-        self.assertRegex(src, r'"--source", choices=\("manual", "auto"\), default="manual"')
+        # The default comes from the task (source_for), resolved before any push.
+        self.assertRegex(src, r'"--source", choices=\("manual", "auto"\), default=None')
+        self.assertIn("a.source = source_for(", src)
         self.assertIn("source=a.source", src)
         self.assertEqual(src.count("ledger=ck.ledger_path(a.host, a.job)"), 2)
         import types
         plan = an.write_plan(types.SimpleNamespace(job=7, push=True, clear=False), 4)
         self.assertIn("source=manual", plan[0])
+
+    def test_only_lidar3d_defaults_to_source_auto(self):
+        reg = an.load_registry()
+        self.assertIn("lidar3d", reg)
+        for task in reg:
+            self.assertEqual(an.source_for(task), "auto" if task == "lidar3d" else "manual", task)
+        self.assertEqual(an.source_for(None), "manual")
+        self.assertEqual(an.source_for("lidar3d", "manual"), "manual")   # --source wins
+        self.assertEqual(an.source_for("bbox", "auto"), "auto")
+        import types
+        for task, given, want in (("lidar3d", None, "auto"), ("tracking", None, "manual"),
+                                  ("lidar3d", "manual", "manual")):
+            a = types.SimpleNamespace(task=task, source=given, model="m", classes="",
+                                      ensemble="")
+            self.assertEqual(an.resolve_options(a, {"default_model": "m"}).source, want)
 
     def test_the_ledger_never_reaches_git(self):
         import os
@@ -8964,6 +8981,33 @@ class LidarMain(unittest.TestCase):
             an.main(["--task", "lidar3d", "--job", "5", "--dry-run"])
         self.assertEqual((seen["n"], seen["total"]), (4, 4))
         self.assertIn("1 track(s) pass validation", err.getvalue())
+
+    def test_a_push_goes_out_as_source_auto_unless_told_otherwise(self):
+        """lidar3d is the N1-01A pre-label, so its tracks are recorded as the
+        model's draft; --source manual still wins. The 2D tracking task stays
+        manual (test_main_pushes_tracks_to_the_right_frames)."""
+        import contextlib
+        import io
+        from unittest import mock
+        frames = [{"index": i, "number": i, "name": "S-A-%06d.pcd" % (i + 1), "points": 1,
+                   "load": (lambda: _pcd([(0, 0, 0, 0)]))} for i in range(4)]
+        for extra, want in (([], "auto"), (["--source", "manual"], "manual")):
+            posted, seen, err = [], {}, io.StringIO()
+            with mock.patch.object(an.ck, "token_for", lambda h, u: "t"), \
+                    mock.patch.object(an.ck, "job_dimension", lambda h, t, j: "3d"), \
+                    mock.patch.object(an.ck, "fetch_clouds", lambda h, t, j, c=None: frames), \
+                    mock.patch.object(an.ck, "label_ids", lambda h, t, j: {"Car": 9}), \
+                    mock.patch.object(an.ck, "get", lambda h, p, t, binary=False: {"tracks": [], "shapes": [], "tags": []}), \
+                    mock.patch.object(an.ck, "patch", lambda h, p, t, payload: posted.append(payload)), \
+                    mock.patch.object(an.ck, "verify_tracks", lambda h, t, j: "ok"), \
+                    mock.patch.dict(an.ADAPTERS, {"lidar3d": self._fake(seen)}), \
+                    contextlib.redirect_stderr(err):
+                an.main(["--task", "lidar3d", "--job", "5", "--push"] + extra)
+            self.assertEqual(len(posted), 1, extra)
+            track = posted[0]["tracks"][0]
+            self.assertEqual(track["source"], want, extra)
+            self.assertEqual({s["source"] for s in track["shapes"] if "source" in s} | {want},
+                             {want}, extra)
 
 
 if __name__ == "__main__":

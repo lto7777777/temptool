@@ -12,9 +12,10 @@ change rather than a code change.
 
 Nothing here is an answer. Every shape still needs a human to check it, and
 accuracy has never been measured against ground truth. Shapes are written
-source=manual by default (--source auto for the old tag), so a finished sample
-shows no "(AUTO)" mark; a local ledger (ledger/, never committed) remembers
-which shapes the tool made, so --clear still removes only its own.
+source=manual by default, so a finished sample shows no "(AUTO)" mark; lidar3d,
+the N1-01A pre-label, writes source=auto instead, and --source overrides
+either. A local ledger (ledger/, never committed) remembers which shapes the
+tool made, so --clear still removes only its own.
 """
 import argparse
 import contextlib
@@ -3827,8 +3828,23 @@ def default_judges(spec, model):
     return []
 
 
+# lidar3d is the N1-01A pre-label: its tracks are the model's draft for a person
+# to correct, so CVAT records them as source=auto and tags them "(AUTO)". Every
+# other task writes samples, which stay source=manual (README, "Shapes are
+# written source=manual"). An explicit --source wins either way.
+AUTO_SOURCE_TASKS = frozenset({"lidar3d"})
+
+
+def source_for(task, given=None):
+    """What CVAT records as the origin of this run's shapes. Pure."""
+    if given:
+        return given
+    return "auto" if task in AUTO_SOURCE_TASKS else "manual"
+
+
 def resolve_options(a, spec):
     """Fill in the values derived from the registry and the raw flags. Pure."""
+    a.source = source_for(getattr(a, "task", None), getattr(a, "source", None))
     a.model = a.model or spec["default_model"]
     a.wanted = (both_spellings(c.strip() for c in a.classes.split(","))
                 if a.classes else None)
@@ -4048,10 +4064,11 @@ def build_parser(reg, for_task=None):
                         "Imported and hand-drawn shapes are never touched "
                         "either way")
     g.add_argument("--yes", action="store_true", help="skip the --clear confirmation")
-    g.add_argument("--source", choices=("manual", "auto"), default="manual",
-                   help="what CVAT records as the shapes' origin. manual "
-                        "(default) shows no tag on the canvas; auto shows "
-                        "\"(AUTO)\"")
+    g.add_argument("--source", choices=("manual", "auto"), default=None,
+                   help="what CVAT records as the shapes' origin. Default: auto "
+                        "for lidar3d, the N1-01A pre-label, so its tracks show "
+                        "\"(AUTO)\" as the model's draft; manual for every other "
+                        "task, which shows no tag on the canvas")
 
     g = section("the model")
     g.add_argument("--model", help="override the task's default model. Read by bbox, cuboid3d, pose, "
