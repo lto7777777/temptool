@@ -66,3 +66,16 @@ onnxruntime>=1.18           # import onnxruntime    measured 1.20.1
 # ---------------------------------------------------------------------------
 scipy>=1.11                 # import scipy          measured 1.17.1
 
+
+# ---------------------------------------------------------------------------
+# lidar3d --lidar-bevfusion only (off by default): spconv, imported by
+# bevfusion3d.py, which annotate.py imports only when that flag is given.
+# Not installed by this file, because its wheel is built for one CUDA version.
+# Put it in a virtual environment made with --system-site-packages, so the
+# packages above stay shared, and run the tool with that environment's Python
+# (README, lidar3d):
+#
+#     python -m venv --system-site-packages .venv-spconv
+#     .venv-spconv/Scripts/python -m pip install spconv-cu124
+#
+# spconv-cu124>=2.3         # import spconv         measured 2.3.8 (with cumm-cu124 0.7.11)

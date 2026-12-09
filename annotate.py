@@ -3341,6 +3341,28 @@ def lidar_min_score(text):
     return out
 
 
+def bevfusion_problems(a):
+    """Why --lidar-bevfusion cannot run with the other lidar3d flags given, as
+    a list (empty when it can). Pure.
+
+    The flag turns on one measured combination: BEVFusion fused with the second
+    model, its own floors and its own linking. Flags that would change one part
+    of it are refused rather than ignored."""
+    if not getattr(a, "lidar_bevfusion", False):
+        return []
+    out = []
+    if not getattr(a, "lidar_judge", True):
+        out.append("--lidar-bevfusion fuses each sweep's boxes with the second LiDAR model's "
+                   "(PointPillars), which --no-lidar-judge switches off")
+    if getattr(a, "lidar_min_score", None):
+        out.append("--lidar-bevfusion brings its own score floors (vehicle 0.55, barrier 0.40, "
+                   "pedestrian 0.45, two_wheels 0.45), so --lidar-min-score cannot change them")
+    if getattr(a, "lidar_min_boxes", track3d.MIN_BOXES) != track3d.MIN_BOXES:
+        out.append("--lidar-bevfusion was measured with the default --lidar-min-boxes (%d), "
+                   "so it cannot be changed" % track3d.MIN_BOXES)
+    return out
+
+
 def _min_score_arg(text):
     try:
         return lidar_min_score(text)
@@ -3386,6 +3408,18 @@ def adapter_lidar3d(frames, label_map, a):
     may be a missed detection as easily as a hidden object, so none is
     marked; the run counts them), pre-annotate Two_wheels, or tell a pickup
     from a car (the run counts the long cars).
+
+    With --lidar-bevfusion (off by default) the detector is BEVFusion
+    (bevfusion3d.py) in place of CenterPoint, and pipeline3d.py's steps run at
+    fixed points of this order: each sweep's boxes fused with the second
+    model's before linking, linking with lower start and continue scores, a
+    track's size from its 3 best boxes with the corner nearest the sensor kept
+    in place, the floors made for this detector, short low-scoring tracks left
+    out, the second opinion asked on the detector's own frames only, a track
+    that stands still written at one centre, the range applied once more, and
+    each stretch written as the fewest keyframes CVAT interpolates it back
+    from. Only that whole combination was measured, so none of it can be
+    switched on alone.
     """
     import torch
     min_boxes = getattr(a, "lidar_min_boxes", track3d.MIN_BOXES)
@@ -3393,13 +3427,25 @@ def adapter_lidar3d(frames, label_map, a):
                                                  if frames else 0)
     wanted = {w.lower() for w in a.wanted} if getattr(a, "wanted", None) else None
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    path, note = lidar3d.choose_weights(beside_script(a.model))
-    if note:
-        print(note, file=sys.stderr)
-    model = lidar3d.load_model(path, dev)
-    # The floors made for the weights that loaded, unless --lidar-min-score set them.
-    floors = (getattr(a, "lidar_min_score", None)
-              or track3d.floors_for(getattr(model, "weights_sha256", None)))
+    bev = bool(getattr(a, "lidar_bevfusion", False))
+    if bev:
+        # Imported here only: bevfusion3d needs spconv, which the rest of the tool does not.
+        import bevfusion3d
+        import pipeline3d
+        for problem in bevfusion_problems(a):
+            raise SystemExit(problem + ". Nothing was written.")
+        # load_model stops with one line when spconv is missing.
+        model = bevfusion3d.load_model(beside_script(os.path.join("models", bevfusion3d.WEIGHTS)),
+                                       dev)
+        floors = dict(pipeline3d.FLOORS)
+    else:
+        path, note = lidar3d.choose_weights(beside_script(a.model))
+        if note:
+            print(note, file=sys.stderr)
+        model = lidar3d.load_model(path, dev)
+        # The floors made for the weights that loaded, unless --lidar-min-score set them.
+        floors = (getattr(a, "lidar_min_score", None)
+                  or track3d.floors_for(getattr(model, "weights_sha256", None)))
     # The second opinion (track3d.CONFIRM says what was measured). Off with
     # --no-lidar-judge, which is the run as it was before 2026-11-25.
     judge = None
@@ -3415,13 +3461,23 @@ def adapter_lidar3d(frames, label_map, a):
         reviewer = camreview.Reviewer()
     tracks, totals, dropped = [], {}, {}
     linked_n = kept_n = split = past = filled = long_cars = 0
+    fusion, keyframes_n, covered_n = {}, 0, 0
     missing = set()
     for key, part in track3d.scenes(frames):
         clouds = lidar_clouds(part)
         poses, fits = track3d.sequence_poses(clouds)
-        found = [lidar3d.detect(model, c, dev) for c in clouds]
+        if bev:
+            found = [bevfusion3d.detect(model, c, dev, score_floor=lidar3d.SCORE_FLOOR)
+                     for c in clouds]
+        else:
+            found = [lidar3d.detect(model, c, dev) for c in clouds]
         seconds = [pointpillars.detect(judge, c, dev) for c in clouds] if judge else None
-        linked = track3d.link(found, poses)
+        backing = None
+        if bev:
+            found, backing = pipeline3d.fuse_sequence(found, seconds, lidar3d.SCORE_FLOOR, fusion)
+            linked = pipeline3d.link(found, poses)
+        else:
+            linked = track3d.link(found, poses)
         linked_n += len(linked)
         worst = min([share for share, _ in fits[1:]] or [1.0])
         print("sequence %s: %d frame(s); the recording car moved %.0f m; worst "
@@ -3430,12 +3486,18 @@ def adapter_lidar3d(frames, label_map, a):
               % (key or "-", len(part), float(np.hypot(*poses[-1][:2, 2])),
                  100.0 * worst, len(linked)), file=sys.stderr)
         for t in linked:
-            info = track3d.describe(t, poses)
+            info = pipeline3d.describe(t, poses) if bev else track3d.describe(t, poses)
             reason = track3d.left_out(info, len(part), floors, min_boxes)
+            if reason is None and bev and pipeline3d.short_low_score(info, floors):
+                reason = pipeline3d.SHORT_REASON
             need = track3d.CONFIRM.get(info["group"])
-            if (reason is None and seconds is not None and need is not None
-                    and track3d.second_opinion(info["boxes"], seconds, info["group"]) < need):
-                reason = "unconfirmed"
+            if reason is None and seconds is not None and need is not None:
+                # With --lidar-bevfusion only the frames holding a BEVFusion box are asked,
+                # so a box the second model found alone cannot confirm itself.
+                asked = (pipeline3d.confirm_rows(info["boxes"], t["items"], backing) if bev
+                         else info["boxes"])
+                if track3d.second_opinion(asked, seconds, info["group"]) < need:
+                    reason = "unconfirmed"
             label = track3d.LABELS.get(info["class"])
             if reason is None and wanted is not None and label.lower() not in wanted:
                 reason = "classes"
@@ -3462,7 +3524,12 @@ def adapter_lidar3d(frames, label_map, a):
                 missing.add(label)
                 continue
             kept_n += 1
-            runs = track3d.in_range_runs(info["boxes"], track3d.RANGE[info["group"]])
+            limit = track3d.RANGE[info["group"]]
+            runs = track3d.in_range_runs(info["boxes"], limit)
+            if bev:
+                # The standing-still rewrite moves boxes after the range cut, so the cut runs again.
+                runs = pipeline3d.range_guard(
+                    pipeline3d.static_runs(runs, info["boxes"], t["items"], poses), limit)
             split += max(len(runs) - 1, 0)
             past += len(info["boxes"]) - sum(len(r) for r in runs)
             for run in runs:
@@ -3471,7 +3538,16 @@ def adapter_lidar3d(frames, label_map, a):
                     ck.cuboid_3d_points((x, y, z), (0.0, 0.0, yaw % (2.0 * math.pi)), size))
                     for k, x, y, z, size, yaw, _ in run]
                 filled += sum(1 for b in run if b[6])
-                tracks.append(ck.track(label_id, ck.close_track(shapes, total)))
+                if bev:
+                    try:
+                        closed = pipeline3d.close_sparse(shapes, total)
+                    except ValueError as e:
+                        raise SystemExit("--lidar-bevfusion: %s. Nothing was written." % e)
+                    keyframes_n += sum(1 for s in closed if not s["outside"])
+                    covered_n += len(run)
+                else:
+                    closed = ck.close_track(shapes, total)
+                tracks.append(ck.track(label_id, closed))
                 totals[label] = totals.get(label, 0) + 1
                 if label == "Car" and run[0][4][0] >= PICKUP_LENGTH:
                     long_cars += 1
@@ -3479,12 +3555,18 @@ def adapter_lidar3d(frames, label_map, a):
              "short": "vehicle with too few boxes mid-sequence",
              "off": "Two_wheels or another group switched off", "classes": "not in --classes",
              "unconfirmed": "not seen by the second model (PointPillars)",
-             "review": "not real by the camera review"}
+             "review": "not real by the camera review",
+             "short_low_score": "short and low-scoring (--lidar-bevfusion)"}
     print("kept %d of %d linked track(s), written as %d CVAT track(s)%s"
           % (kept_n, linked_n, len(tracks),
              "; left out: " + ", ".join("%d %s" % (n, words.get(r, r))
                                         for r, n in sorted(dropped.items()))
              if dropped else ""), file=sys.stderr)
+    if bev:
+        print("  --lidar-bevfusion: %d BEVFusion box(es) fused with a PointPillars box; the CVAT "
+              "tracks are written as %d keyframe(s) for the %d cuboid(s) they cover, and CVAT "
+              "interpolates the frames between keyframes"
+              % (fusion.get("fused_pairs", 0), keyframes_n, covered_n), file=sys.stderr)
     if split:
         print("  %d track(s) were cut where the object left its range; the guideline "
               "starts a new track when it comes back" % split, file=sys.stderr)
@@ -3775,6 +3857,7 @@ def run_problems(a):
         for flag, text in why:
             if getattr(a, flag, None):
                 out.append("%s: %s" % (a.task, text))
+        out += ["%s: %s" % (a.task, text) for text in bevfusion_problems(a)]
     return out
 
 
@@ -4364,6 +4447,20 @@ def build_parser(reg, for_task=None):
                         "tags. Without it such a push stops before the model runs, because "
                         "lidar3d only adds and its tracks would sit on top of that work "
                         "(job 2620, 2026-11-26: 87 tracks landed on 646)")
+    g.add_argument("--lidar-bevfusion", action="store_true",
+                   help="lidar3d: off by default. Detects with a BEVFusion LiDAR model in place "
+                        "of CenterPoint (--model is not read), fuses its boxes with the second "
+                        "model's before linking, links from lower scores, takes a track's size "
+                        "from its 3 best boxes, writes a track that stands still at one centre "
+                        "and each track as the fewest keyframes CVAT interpolates back, with "
+                        "floors vehicle 0.55, barrier 0.40, pedestrian 0.45, two_wheels 0.45. "
+                        "Needs spconv (a Python with it, see README), a CUDA GPU and the second "
+                        "model, so not with --no-lidar-judge, --lidar-min-score or "
+                        "--lidar-min-boxes; not measured together with --lidar-review. "
+                        "Replayed on 75 held-out "
+                        "nuScenes scenes: 10.4%% fewer correction actions than the default, "
+                        "counted for an annotator who wastes none, not timed with people "
+                        "(bevfusion3d.py, pipeline3d.py)")
     return p
 
 
@@ -4419,6 +4516,13 @@ def main(argv=None):
     # refusal above comes first, as it always has.
     for problem in run_problems(a):
         p.error(problem)
+    if a.task in POINT_CLOUD_TASKS and getattr(a, "lidar_bevfusion", False):
+        # Before any login or frame: without spconv, or without a CUDA GPU for
+        # its sparse convolutions, the run cannot detect anything.
+        import bevfusion3d
+        bevfusion3d.require_spconv()
+        bevfusion3d.require_cuda()
+        bevfusion3d.require_weights(beside_script(os.path.join("models", bevfusion3d.WEIGHTS)))
 
     token = None
     if a.job:
@@ -4548,8 +4652,12 @@ def main(argv=None):
         frames = frames[:a.limit]
 
     check_track(frames, spec, a.task, a.force_track)
+    shown_model = a.model
+    if a.task in POINT_CLOUD_TASKS and getattr(a, "lidar_bevfusion", False):
+        import bevfusion3d      # imported above already; --model is not read with this flag
+        shown_model = "models/" + bevfusion3d.WEIGHTS + " (--lidar-bevfusion)"
     print("task %s | shape %s | model %s | %d frames"
-          % (a.task, spec["shape"], a.model, len(frames)), file=sys.stderr)
+          % (a.task, spec["shape"], shown_model, len(frames)), file=sys.stderr)
     t0 = time.time()
     a.face_origins = {}
     if a.report:

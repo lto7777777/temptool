@@ -14,6 +14,7 @@ python annotate.py --task seg  --images ./frames --stats      # offline, no CVAT
 python annotate.py --task seg  --job <id> --user <MSSV> --push --dry-run
 python annotate.py --job <id> --user <MSSV> --report reports/job.md   # read-only: what still needs a person
 python -m unittest test_geometry                              # offline tests, no network
+                                                              # (with -I: python -I -m unittest discover -s . -p test_geometry.py)
 ```
 
 **`--report FILE` says which frames still need a person.** It sorts every frame of the job
@@ -1241,6 +1242,86 @@ stops at the limit is still closed against the whole job, so nothing stays open 
 that were not run. The point clouds load into memory only; `--cache` against a remote host
 needs `--allow-local-copy`, as for images. The regression case runs on `fixtures/lidar2801`,
 job 2801's 40 point clouds under their own names, kept local like every fixture.
+
+### `--lidar-bevfusion` (off by default)
+
+One flag switches on one measured combination, and only the whole of it:
+
+- **Detector.** The LiDAR-only branch of BEVFusion (`bevfusion3d.py`, voxel 0.075 m),
+  fine-tuned for 6 passes on single nuScenes sweeps, replaces CenterPoint. `--model` is not
+  read. The weights are `models/bevfusion_lidar_0075voxel_1sweep_ft_nus_20261209-e1222505.pth`.
+  The loader refuses any other file by SHA-256 and opens it with `weights_only=True`.
+- **Fusion.** Each sweep's BEVFusion boxes are fused with the PointPillars boxes before
+  linking: same group, footprint IoU over 0.5, PointPillars weighted 0.5. A box only one
+  model found keeps a reduced score.
+- **Linking.** A track starts from a box scoring 0.15 and continues down to 0.12 (the default
+  linking uses 0.30 and 0.15).
+- **Clean-up** (`pipeline3d.py`):
+  - A track's size comes from its 3 best boxes.
+  - Each box keeps the corner nearest the sensor where the detector put it.
+  - Floors: vehicle 0.55, barrier 0.40, pedestrian 0.45, two_wheels 0.45, so two-wheelers
+    are written too.
+  - A track with fewer than 5 boxes whose best score is under its floor plus 0.20 is left out.
+  - The second opinion is asked only on frames that hold a BEVFusion box.
+  - A track standing still within 0.5 m is written at one centre, and the range is
+    applied again after that.
+- **Keyframes.** Each track is written as the fewest keyframes from which CVAT's
+  interpolation gives back every box within half the edit tolerance.
+
+It refuses `--no-lidar-judge`, `--lidar-min-score` and a non-default `--lidar-min-boxes`,
+since each would change one part of the combination. Tracks are still pushed as
+`source=auto`, and the camera review stays a separate opt-in; it was not measured together
+with this flag.
+
+The detector needs `spconv`, which the other tasks do not, so it lives in its own virtual
+environment that shares the installed packages. `annotate.py` imports `spconv` and the
+BEVFusion code only when the flag is given. Without the flag, any Python runs the tool as
+before. With the flag and no `spconv`, the run stops with one line that names this route.
+The sparse convolutions in this `spconv` build run on CUDA only, so with the flag and no
+CUDA GPU the run also stops with one line, before any frame is read.
+
+```
+python -m venv --system-site-packages .venv-spconv
+.venv-spconv/Scripts/python -m pip install spconv-cu124
+.venv-spconv/Scripts/python annotate.py --task lidar3d --images fixtures/lidar2801 --dry-run --stats --lidar-bevfusion
+```
+
+Measured by replaying the tool from detection caches on the 75 held-out scenes of the
+nuScenes val test half, against the default lidar3d run:
+
+| | default | `--lidar-bevfusion` |
+|---|---|---|
+| per-track correction actions | 32,286 | 28,928 (-10.4%) |
+| frame-level cost | 36,353 | 33,830 (-6.9%) |
+| matched 3D IoU | 0.625 | 0.668 |
+| overlapping track pairs | 131 | 17 |
+| detection time per keyframe (RTX 4060 Laptop, median) | 34 ms | about 51 ms |
+
+The tool with the flag gives these numbers exactly when its detector is served from the
+same caches. Run live on 2 calibration scenes, it gives the same 1,305 boxes, frames and
+classes as the cache. Its values differ from the cache by GPU rounding that changes from
+run to run (over two runs: up to about 7 mm in position and size, 0.001 in score, and up
+to 0.07 rad of yaw on a few boxes), so two runs on the same frames can write slightly
+different tracks. The training code that made the cache gives the tool's values exactly
+when run in the same process.
+
+Caveats:
+
+- This is a replay, not a timed test with annotators.
+- The action counts come from a model of an annotator who never wastes an action. The flag
+  writes sparse keyframes, so its count is the sparse one. Counted dense on both sides, the
+  gain is 8.9% (29,427).
+- It writes more phantom boxes than the same detector with the default linking thresholds
+  and its own floors, pedestrian 0.40 (4,326 against 3,387 on the test half), in exchange
+  for fewer missed boxes.
+- Choosing the keyframes takes time that grows with the cube of a track's length: about
+  0.02 s for a 40-frame track, 2 s for 200 frames and 16 s for 400 frames (measured on
+  this laptop). The 40-frame sequences it was measured on are fast; a job with many long
+  tracks will be slow.
+- The test half had already been looked at before the linking thresholds were chosen, so it
+  is no longer an untouched holdout for this choice.
+- The keyframe compression assumes CVAT interpolates rotation the short way round; not yet
+  checked on a CVAT server.
 
 ## The two cuboid layouts
 

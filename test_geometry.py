@@ -413,12 +413,13 @@ class Dependencies(unittest.TestCase):
         local = {"annotate", "cvatkit", "localcheck", "localcheck3d",
                  "pcd3d", "test_geometry", "demo", "guide", "framecheck",
                  "roadscene", "demo_day11", "demo_day11_ui", "regress", "demo_push",
-                 "lidar3d", "track3d", "pointpillars", "camreview"}
+                 "lidar3d", "track3d", "pointpillars", "camreview", "bevfusion3d", "pipeline3d"}
         cls.third_party = set()
         for name in ("annotate.py", "cvatkit.py", "localcheck.py",
                      "localcheck3d.py", "pcd3d.py", "test_geometry.py", "guide.py",
                      "framecheck.py", "roadscene.py", "demo_day11.py",
-                     "demo_day11_ui.py", "lidar3d.py", "track3d.py", "pointpillars.py", "camreview.py"):
+                     "demo_day11_ui.py", "lidar3d.py", "track3d.py", "pointpillars.py", "camreview.py",
+                     "bevfusion3d.py", "pipeline3d.py"):
             path = os.path.join(cls.here, name)
             with open(path, encoding="utf-8") as fh:
                 tree = ast.parse(fh.read(), name)
@@ -6092,7 +6093,8 @@ class HelpText(unittest.TestCase):
         import re
         entries = self.entries(self.full())
         # 71 -> 73 on 2026-11-24: lidar3d's --lidar-min-score and --lidar-min-boxes; 74 on 2026-11-25: --lidar-judge; 75: --lidar-review; 76: --allow-nonempty-job.
-        self.assertEqual(len(entries), 76)
+        # 77 on 2026-12-09: --lidar-bevfusion.
+        self.assertEqual(len(entries), 77)
         bare = [flag for flag, lines in entries.items()
                 if len(lines) == 1 and not re.search(r"\S {2,}\S", lines[0].strip())]
         self.assertEqual(bare, [])
@@ -6168,7 +6170,7 @@ class HelpText(unittest.TestCase):
         with contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as e:
             an.main(["--help"])
         self.assertEqual(e.exception.code, 0)
-        self.assertEqual(len(self.entries(out.getvalue())), 76)
+        self.assertEqual(len(self.entries(out.getvalue())), 77)
 
     @staticmethod
     def _reads():
@@ -9008,6 +9010,577 @@ class LidarMain(unittest.TestCase):
             self.assertEqual(track["source"], want, extra)
             self.assertEqual({s["source"] for s in track["shapes"] if "source" in s} | {want},
                              {want}, extra)
+
+
+class LidarBevfusion(unittest.TestCase):
+    """lidar3d --lidar-bevfusion, off by default: the flag, what it refuses, the
+    imports it keeps out of every other run, the weights check, and the steps
+    of pipeline3d.py one by one."""
+
+    LABELS = {"Car": 1, "Barrier": 2, "Pedestrian": 3, "Truck": 4, "Two_wheels": 5}
+
+    @staticmethod
+    def _args(argv):
+        return an.build_parser(an.load_registry()).parse_args(argv)
+
+    @staticmethod
+    def _folder(d, n=6):
+        import os
+        for i in range(n):
+            with open(os.path.join(d, "S-A-%06d.pcd" % (i + 1)), "wb") as fh:
+                fh.write(_pcd([(0, 0, 0, 0)]))
+
+    # ---------------------------------------------------------------- the flag
+
+    def test_the_flag_is_off_by_default(self):
+        a = self._args(["--task", "lidar3d", "--images", "x", "--dry-run"])
+        self.assertIs(a.lidar_bevfusion, False)
+        self.assertEqual(an.bevfusion_problems(a), [])
+        a = self._args(["--task", "lidar3d", "--images", "x", "--dry-run", "--lidar-bevfusion"])
+        self.assertIs(a.lidar_bevfusion, True)
+        self.assertEqual(an.run_problems(a), [])
+
+    def test_flags_that_would_change_one_part_of_it_are_refused(self):
+        a = self._args(["--task", "lidar3d", "--images", "x", "--dry-run", "--lidar-bevfusion",
+                        "--no-lidar-judge", "--lidar-min-score", "vehicle=0.5"])
+        problems = an.run_problems(a)
+        self.assertEqual(len(problems), 2, problems)
+        self.assertIn("--no-lidar-judge", problems[0])
+        self.assertIn("--lidar-min-score", problems[1])
+        # Without the flag the same two flags are what they always were.
+        a = self._args(["--task", "lidar3d", "--images", "x", "--dry-run",
+                        "--no-lidar-judge", "--lidar-min-score", "vehicle=0.5"])
+        self.assertEqual(an.run_problems(a), [])
+
+    def test_missing_weights_stop_before_any_login(self):
+        import os
+        import tempfile
+        import bevfusion3d
+        with tempfile.TemporaryDirectory() as d:
+            missing = os.path.join(d, bevfusion3d.WEIGHTS)
+            with self.assertRaises(SystemExit) as cm:
+                bevfusion3d.require_weights(missing)
+            self.assertIn("no weights at", str(cm.exception))
+            with open(missing, "wb") as fh:
+                fh.write(b"x")
+            self.assertIsNone(bevfusion3d.require_weights(missing))
+
+    def test_the_flag_reaches_the_adapter(self):
+        import contextlib
+        import io
+        import tempfile
+        from unittest import mock
+        import bevfusion3d
+        for extra, want in (([], False), (["--lidar-bevfusion"], True)):
+            seen = {}
+
+            def adapter(frames, label_map, a):
+                seen["flag"] = a.lidar_bevfusion
+                seen["judge"] = a.lidar_judge
+                shapes = [ck.tracked_shape(f["index"], "cuboid", [0.0] * 16) for f in frames]
+                return [ck.track(label_map["Car"], ck.close_track(shapes, a.total_frames))], {}
+            err = io.StringIO()
+            with tempfile.TemporaryDirectory() as d:
+                self._folder(d)
+                with mock.patch.dict(an.ADAPTERS, {"lidar3d": adapter}), \
+                        mock.patch.object(bevfusion3d, "require_spconv", lambda: None), \
+                        mock.patch.object(bevfusion3d, "require_cuda", lambda device=None: None), \
+                        mock.patch.object(bevfusion3d, "require_weights", lambda path: None), \
+                        contextlib.redirect_stderr(err):
+                    an.main(["--task", "lidar3d", "--images", d, "--dry-run"] + extra)
+            self.assertEqual(seen, {"flag": want, "judge": True}, extra)
+            # The run's header names the weights that run, not --model's.
+            self.assertEqual(bevfusion3d.WEIGHTS in err.getvalue(), want, extra)
+            if want:
+                self.assertIn("models/" + bevfusion3d.WEIGHTS, err.getvalue())
+
+    def test_min_boxes_is_refused_with_the_flag(self):
+        import track3d
+        a = self._args(["--task", "lidar3d", "--images", "x", "--dry-run", "--lidar-bevfusion",
+                        "--lidar-min-boxes", "2"])
+        problems = an.run_problems(a)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("--lidar-min-boxes", problems[0])
+        # The default value, written out, is not a change.
+        a = self._args(["--task", "lidar3d", "--images", "x", "--dry-run", "--lidar-bevfusion",
+                        "--lidar-min-boxes", str(track3d.MIN_BOXES)])
+        self.assertEqual(an.run_problems(a), [])
+        a = self._args(["--task", "lidar3d", "--images", "x", "--dry-run",
+                        "--lidar-min-boxes", "2"])
+        self.assertEqual(an.run_problems(a), [])
+
+    def test_without_cuda_the_run_stops_in_one_line_before_any_frame(self):
+        import contextlib
+        import io
+        import tempfile
+        from unittest import mock
+        import bevfusion3d
+        import torch
+
+        def never(frames, label_map, a):
+            raise AssertionError("the adapter ran without a CUDA GPU")
+        with tempfile.TemporaryDirectory() as d:
+            self._folder(d)
+            with mock.patch.object(bevfusion3d, "require_spconv", lambda: None), \
+                    mock.patch.object(torch.cuda, "is_available", lambda: False), \
+                    mock.patch.dict(an.ADAPTERS, {"lidar3d": never}), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as e:
+                an.main(["--task", "lidar3d", "--images", d, "--dry-run", "--lidar-bevfusion"])
+        text = str(e.exception)
+        self.assertNotIn(chr(10), text)
+        self.assertIn("needs a CUDA GPU", text)
+        self.assertIn("Nothing was written", text)
+
+    def test_load_model_on_a_cpu_device_stops_before_the_file_is_read(self):
+        import os
+        import tempfile
+        from unittest import mock
+        import bevfusion3d
+        import torch
+
+        def never(*args, **kwargs):
+            raise AssertionError("the weights were read for a CPU device")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, bevfusion3d.WEIGHTS)
+            with open(path, "wb") as fh:
+                fh.write(b"x")
+            with mock.patch.object(bevfusion3d, "require_spconv", lambda: None), \
+                    mock.patch.object(bevfusion3d, "sha256_of", never), \
+                    mock.patch.object(torch, "load", never), \
+                    self.assertRaises(SystemExit) as e:
+                bevfusion3d.load_model(path, "cpu")
+        self.assertIn("needs a CUDA GPU", str(e.exception))
+        self.assertNotIn(chr(10), str(e.exception))
+        # A CUDA device name is not enough when torch sees no device to run on.
+        with mock.patch.object(torch.cuda, "is_available", lambda: True), \
+                mock.patch.object(torch.cuda, "device_count", lambda: 0), \
+                self.assertRaises(SystemExit) as e:
+            bevfusion3d.require_cuda("cuda")
+        self.assertIn("needs a CUDA GPU", str(e.exception))
+
+    def test_without_spconv_the_run_stops_in_one_line_before_any_frame(self):
+        import contextlib
+        import io
+        import sys
+        import tempfile
+        from unittest import mock
+
+        def never(frames, label_map, a):
+            raise AssertionError("the adapter ran without spconv")
+        with tempfile.TemporaryDirectory() as d:
+            self._folder(d)
+            with mock.patch.dict(sys.modules, {"spconv": None, "spconv.pytorch": None}), \
+                    mock.patch.dict(an.ADAPTERS, {"lidar3d": never}), \
+                    contextlib.redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as e:
+                an.main(["--task", "lidar3d", "--images", d, "--dry-run", "--lidar-bevfusion"])
+        text = str(e.exception)
+        self.assertNotIn(chr(10), text)
+        self.assertIn("needs spconv", text)
+        self.assertIn(".venv-spconv", text)
+        self.assertIn("Nothing was written", text)
+
+    # ---------------------------------------------------------------- the adapter with the flag
+
+    def _run_flag(self, plant, judge, n=6, total=10):
+        """adapter_lidar3d with the flag, the detectors planted; records what
+        track3d.link and track3d.left_out were called with."""
+        import contextlib
+        import io
+        from types import SimpleNamespace
+        from unittest import mock
+        import bevfusion3d
+        import lidar3d
+        import pointpillars
+        import track3d
+        data = _pcd([(0, 0, 0, 0)])
+        frames = [{"index": i, "number": i, "name": "S-A-%06d.pcd" % (i + 1), "points": None,
+                   "load": (lambda: data)} for i in range(n)]
+        a = SimpleNamespace(model="m.pth", total_frames=total, wanted=None, lidar_min_score=None,
+                            lidar_min_boxes=3, lidar_judge=True, lidar_bevfusion=True)
+
+        def planted(source, floors):
+            seen = {"k": 0}
+
+            def detect(model, cloud, device="cpu", score_floor=0.1):
+                floors.append(score_floor)
+                k = seen["k"]
+                seen["k"] += 1
+                return [dict(b) for b in source.get(k, [])]
+            return detect
+
+        def refuse(*args, **kwargs):
+            raise AssertionError("CenterPoint was loaded under --lidar-bevfusion")
+        calls = {"link": [], "left_out": [], "det_floor": [], "pp_floor": [], "weights": []}
+        real_link, real_left_out = track3d.link, track3d.left_out
+
+        def link(found, poses, *args, **kwargs):
+            calls["link"].append((args, kwargs))
+            return real_link(found, poses, *args, **kwargs)
+
+        def left_out(info, n_frames, *args, **kwargs):
+            calls["left_out"].append(args)
+            return real_left_out(info, n_frames, *args, **kwargs)
+
+        def load(path, device="cpu"):
+            calls["weights"].append(path)
+            return object()
+        err = io.StringIO()
+        with mock.patch.object(lidar3d, "load_model", refuse), \
+                mock.patch.object(lidar3d, "detect", refuse), \
+                mock.patch.object(bevfusion3d, "load_model", load), \
+                mock.patch.object(bevfusion3d, "detect", planted(plant, calls["det_floor"])), \
+                mock.patch.object(pointpillars, "load_model", lambda path, dev="cpu": object()), \
+                mock.patch.object(pointpillars, "detect", planted(judge, calls["pp_floor"])), \
+                mock.patch.object(track3d, "sequence_poses",
+                                  lambda clouds: ([np.eye(3)] * len(clouds),
+                                                  [(1.0, 0.0)] * len(clouds))), \
+                mock.patch.object(track3d, "link", link), \
+                mock.patch.object(track3d, "left_out", left_out), \
+                contextlib.redirect_stderr(err):
+            tracks, totals = an.adapter_lidar3d(frames, self.LABELS, a)
+        return tracks, totals, err.getvalue(), calls
+
+    def test_floors_link_scores_and_sparse_keyframes_are_applied(self):
+        import os
+        import bevfusion3d
+        import pipeline3d
+        plant = {k: [_box("car", 0.0, 10.0, score=0.8),
+                     _box("bicycle", 5.0, 5.0, score=0.9, size=(1.8, 0.6, 1.2)),
+                     _box("pedestrian", -5.0, 5.0, score=0.6, size=(0.7, 0.7, 1.7))]
+                 for k in range(6)}
+        judge = {k: [_box("car", 0.0, 10.0, score=0.8)] for k in range(6)}
+        tracks, totals, err, calls = self._run_flag(plant, judge)
+        # linking from the flag's start and continue scores
+        self.assertEqual(calls["link"], [((), {"start": 0.15, "floor": 0.12})])
+        # the flag's floors for every track, whatever --lidar-min-score held
+        self.assertTrue(calls["left_out"])
+        for args in calls["left_out"]:
+            self.assertEqual(args[0], {"vehicle": 0.55, "barrier": 0.40, "pedestrian": 0.45,
+                                       "two_wheels": 0.45})
+        self.assertEqual(args[0], pipeline3d.FLOORS)
+        self.assertEqual([os.path.basename(p) for p in calls["weights"]], [bevfusion3d.WEIGHTS])
+        self.assertEqual(set(calls["det_floor"]), {0.1})
+        # Car: fused with the second model's box, (0.8 + 0.5 x 0.8) / 1.5 = 0.8.
+        # Two_wheels, which the default leaves out: 0.9 / 1.5 = 0.6 over its floor 0.45.
+        # Pedestrian found by BEVFusion alone: 0.6 / 1.5 = 0.4, under its floor 0.45.
+        self.assertEqual(totals, {"Car": 1, "Two_wheels": 1})
+        self.assertIn("1 best box under its group's score", err)
+        self.assertIn("--lidar-bevfusion: 6 BEVFusion box(es) fused with a PointPillars box", err)
+        # A car standing still on six frames is one keyframe, held until the outside shape.
+        car = next(t for t in tracks if t["label_id"] == 1)["shapes"]
+        self.assertEqual([(s["frame"], s["outside"]) for s in car], [(0, False), (6, True)])
+        self.assertIn("written as 2 keyframe(s) for the 12 cuboid(s) they cover", err)
+
+    def test_a_box_the_second_model_found_alone_cannot_confirm_itself(self):
+        # A barrier BEVFusion sees on frames 0-2; on frames 3-5 only PointPillars sees it,
+        # and those boxes (0.9 x 0.5 / 1.5 = 0.3) continue the same track. Asked on every
+        # frame, the second model would confirm the track with its own boxes; asked on the
+        # frames that hold a BEVFusion box, it has seen nothing there.
+        size = (0.5, 2.4, 1.0)
+        plant = {k: [_box("barrier", 3.0, 8.0, score=0.8, size=size)] for k in range(3)}
+        judge = {k: [_box("barrier", 3.0, 8.0, score=0.9, size=size)] for k in range(3, 6)}
+        _, totals, err, _ = self._run_flag(plant, judge)
+        self.assertEqual(totals, {})
+        self.assertIn("1 not seen by the second model", err)
+        # A PointPillars box beside the BEVFusion box of frame 1 (not on it, so not fused
+        # into it) confirms the track as it would without the flag.
+        judge[1] = [_box("barrier", 3.6, 8.0, score=0.9, size=size)]
+        _, totals, err, _ = self._run_flag(plant, judge)
+        self.assertEqual(totals, {"Barrier": 1})
+        self.assertNotIn("not seen by the second model", err)
+
+    # ---------------------------------------------------------------- weights and imports
+
+    def test_the_weights_are_checked_by_sha256_before_they_are_opened(self):
+        import os
+        import tempfile
+        from unittest import mock
+        import bevfusion3d
+        import torch
+        self.assertIn(bevfusion3d.WEIGHTS_SHA256[:8], bevfusion3d.WEIGHTS)
+        self.assertEqual(len(bevfusion3d.WEIGHTS_SHA256), 64)
+
+        def never(*args, **kwargs):
+            raise AssertionError("a file with the wrong SHA-256 was opened as a checkpoint")
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, bevfusion3d.WEIGHTS)
+            with open(path, "wb") as fh:
+                fh.write(b"not the weights")
+            with mock.patch.object(bevfusion3d, "require_spconv", lambda: None), \
+                    mock.patch.object(bevfusion3d, "require_cuda", lambda device=None: None), \
+                    mock.patch.object(torch, "load", never), \
+                    self.assertRaises(SystemExit) as e:
+                bevfusion3d.load_model(path, "cuda")
+            self.assertIn("refusing to load it", str(e.exception))
+            self.assertIn(bevfusion3d.sha256_of(path), str(e.exception))
+            with mock.patch.object(bevfusion3d, "require_spconv", lambda: None), \
+                    mock.patch.object(bevfusion3d, "require_cuda", lambda device=None: None), \
+                    self.assertRaises(SystemExit) as e:
+                bevfusion3d.load_model(os.path.join(d, "missing.pth"), "cuda")
+            self.assertIn("no weights", str(e.exception))
+
+    def test_the_shipped_weights_file_matches_its_sha256(self):
+        import os
+        import bevfusion3d
+        path = os.path.join(os.path.dirname(os.path.abspath(an.__file__)), "models",
+                            bevfusion3d.WEIGHTS)
+        if not os.path.exists(path):
+            self.skipTest("the weights file is not in models/")
+        self.assertEqual(bevfusion3d.sha256_of(path), bevfusion3d.WEIGHTS_SHA256)
+
+    def test_spconv_and_the_flag_modules_are_imported_only_inside_functions(self):
+        import ast
+        import os
+        here = os.path.dirname(os.path.abspath(an.__file__))
+
+        def top_and_all(name):
+            with open(os.path.join(here, name), encoding="utf-8") as fh:
+                tree = ast.parse(fh.read(), name)
+
+            def names(nodes):
+                out = set()
+                for n in nodes:
+                    if isinstance(n, ast.Import):
+                        out |= {al.name.split(".")[0] for al in n.names}
+                    elif isinstance(n, ast.ImportFrom) and n.module:
+                        out.add(n.module.split(".")[0])
+                return out
+            return names(tree.body), names(ast.walk(tree))
+        top, every = top_and_all("annotate.py")
+        self.assertFalse({"bevfusion3d", "pipeline3d", "spconv"} & top)
+        self.assertTrue({"bevfusion3d", "pipeline3d"} <= every)
+        top, every = top_and_all("bevfusion3d.py")
+        self.assertNotIn("spconv", top)
+        self.assertNotIn("torch", top)
+        self.assertIn("spconv", every)
+        top, _ = top_and_all("pipeline3d.py")
+        self.assertFalse({"spconv", "torch", "bevfusion3d"} & top)
+
+    def test_a_run_without_the_flag_never_imports_them(self):
+        import json
+        import os
+        import subprocess
+        import sys
+        here = os.path.dirname(os.path.abspath(an.__file__))
+        code = "\n".join([
+            "import sys, json",
+            "sys.path.insert(0, %r)" % here,
+            "from types import SimpleNamespace",
+            "from unittest import mock",
+            "import numpy as np",
+            "import annotate as an, lidar3d, pointpillars, track3d",
+            "box = {'label': 'car', 'score': 0.9, 'centre': (0.0, 10.0, -1.0),",
+            "       'size': (4.5, 1.9, 1.6), 'yaw': 0.0, 'velocity': (0.0, 0.0)}",
+            "frames = [{'index': i, 'name': 'S-A-%06d.pcd' % i, 'points': None,",
+            "           'load': (lambda: b'')} for i in range(4)]",
+            "a = SimpleNamespace(model='m.pth', total_frames=4, wanted=None, lidar_min_score=None,",
+            "                    lidar_min_boxes=3, lidar_judge=False)",
+            "with mock.patch.object(an, 'lidar_clouds', lambda part: [None] * len(part)), \\",
+            "        mock.patch.object(lidar3d, 'load_model', lambda p, d='cpu': object()), \\",
+            "        mock.patch.object(lidar3d, 'detect', lambda m, c, d='cpu': [dict(box)]), \\",
+            "        mock.patch.object(track3d, 'sequence_poses',",
+            "                          lambda c: ([np.eye(3)] * len(c), [(1.0, 0.0)] * len(c))):",
+            "    tracks, totals = an.adapter_lidar3d(frames, {'Car': 1}, a)",
+            "print(json.dumps({'totals': totals, 'loaded': sorted(m for m in sys.modules",
+            "                  if m.split('.')[0] in ('bevfusion3d', 'pipeline3d', 'spconv', 'cumm'))}))",
+        ])
+        got = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True,
+                             timeout=300)
+        self.assertEqual(got.returncode, 0, got.stderr[-2000:])
+        out = json.loads(got.stdout.strip().splitlines()[-1])
+        self.assertEqual(out, {"totals": {"Car": 1}, "loaded": []})
+
+    # ---------------------------------------------------------------- pipeline3d, step by step
+
+    def test_fusion_with_no_weight_on_the_second_model_changes_nothing(self):
+        import pipeline3d
+        det = [_box("car", 0.0, 10.0, score=0.7), _box("traffic_cone", 2.0, 2.0, score=0.5),
+               _box("barrier", 5.0, 5.0, score=0.3, size=(0.5, 2.4, 1.0))]
+        pp = [_box("car", 0.1, 10.0, score=0.9), _box("pedestrian", 9.0, 9.0, score=0.9)]
+        boxes, backed = pipeline3d.fuse_sweep(det, pp, pp_weight=0.0, score_floor=0.1)
+        self.assertEqual(boxes, det)
+        self.assertEqual(backed, [True, True, True])
+
+    def test_fusion_of_a_pair_and_of_boxes_found_once(self):
+        import math
+        import pipeline3d
+        det = [_box("car", 10.0, 0.0, score=0.6), _box("car", 30.0, 0.0, score=0.3)]
+        pp = [_box("car", 10.2, 0.0, score=0.9, yaw=math.pi),           # the same car, turned round
+              _box("truck", 30.0, 0.1, score=0.8),                       # the same group: vehicle
+              _box("barrier", 5.0, 5.0, score=0.9, size=(0.5, 2.4, 1.0)),
+              _box("pedestrian", 40.0, 0.0, score=0.1, size=(0.7, 0.7, 1.7))]
+        stats = {}
+        boxes, backed = pipeline3d.fuse_sweep(det, pp, score_floor=0.1, stats=stats)
+        self.assertEqual(stats, {"fused_pairs": 2, "sweeps": 1})
+        by_score = [(b["label"], round(b["score"], 6)) for b in boxes]
+        # (0.6 + 0.5 x 0.9) / 1.5 = 0.7; (0.3 + 0.5 x 0.8) / 1.5 = 0.466667, labelled by the
+        # heavier box, the truck (0.4 against 0.3); the barrier alone 0.45 / 1.5 = 0.3; the
+        # pedestrian alone 0.05 / 1.5, under the floor.
+        self.assertEqual(by_score, [("car", 0.7), ("truck", 0.466667), ("barrier", 0.3)])
+        self.assertEqual(backed, [True, True, False])
+        car = boxes[0]
+        w1, w2 = 0.6, 0.45
+        self.assertAlmostEqual(car["centre"][0], (w1 * 10.0 + w2 * 10.2) / (w1 + w2))
+        self.assertAlmostEqual(car["yaw"], 0.0)               # the turned box does not swing it
+        self.assertEqual(boxes[2]["centre"], (5.0, 5.0, -1.0))  # one box keeps its geometry
+
+    def test_fusion_never_joins_two_boxes_of_one_model(self):
+        import pipeline3d
+        det = [_box("car", 10.0, 0.0, score=0.8), _box("truck", 10.0, 0.0, score=0.7)]
+        boxes, backed = pipeline3d.fuse_sweep(det, [], score_floor=None)
+        self.assertEqual([b["label"] for b in boxes], ["car", "truck"])
+        self.assertEqual(backed, [True, True])
+
+    def test_fuse_sequence_records_which_boxes_hold_a_detector_box(self):
+        import pipeline3d
+        det = [[_box("car", 10.0, 0.0, score=0.6)], []]
+        pp = [[], [_box("car", 10.0, 0.0, score=0.9)]]
+        sweeps, backing = pipeline3d.fuse_sequence(det, pp, 0.1)
+        self.assertEqual([[backing[id(b)][1] for b in sw] for sw in sweeps], [[True], [False]])
+        with self.assertRaises(ValueError):
+            pipeline3d.fuse_sequence(det, pp[:1])
+
+    @staticmethod
+    def _track(boxes, group="vehicle"):
+        """A linked track (track3d.link's form) in a still world: identity poses."""
+        items = [(k, b, np.array(b["centre"][:2], np.float64), b["yaw"]) for k, b in boxes]
+        return {"items": items, "group": group}, [np.eye(3)] * (boxes[-1][0] + 1)
+
+    def test_with_every_box_and_no_anchor_describe_is_the_tool_s_own(self):
+        import pipeline3d
+        import track3d
+        boxes = [(0, _box("car", 0.0, 10.0, score=0.9)), (1, _box("car", 0.5, 10.0, score=0.4)),
+                 (3, _box("truck", 1.0, 10.1, score=0.6, size=(6.0, 2.2, 2.4))),
+                 (4, _box("car", 1.5, 10.0, score=0.7, size=(4.9, 2.0, 1.7)))]
+        for group in ("vehicle", "barrier"):
+            t, poses = self._track(boxes, group)
+            self.assertEqual(pipeline3d.track_boxes(t, poses, top_k=None),
+                             track3d.track_boxes(t, poses))
+            self.assertEqual(pipeline3d.describe(t, poses, top_k=None, anchor=False),
+                             track3d.describe(t, poses))
+
+    def test_the_size_comes_from_the_three_best_boxes(self):
+        import pipeline3d
+        import track3d
+        sizes = [(4.0, 1.8, 1.5), (4.2, 1.8, 1.5), (5.0, 2.0, 1.6), (5.1, 2.0, 1.6), (5.2, 2.1, 1.6)]
+        scores = [0.9, 0.9, 0.3, 0.3, 0.95]
+        boxes = [(k, _box("car", 0.0, 10.0, score=s, size=z)) for k, (s, z) in enumerate(zip(scores, sizes))]
+        t, poses = self._track(boxes)
+        rows = pipeline3d.track_boxes(t, poses)
+        want = track3d.locked_size([t["items"][i] for i in (0, 1, 4)])
+        self.assertEqual({r[4] for r in rows}, {want})
+        self.assertEqual(pipeline3d.top_k_items(t["items"], 3), [t["items"][i] for i in (0, 1, 4)])
+        self.assertEqual(pipeline3d.top_k_items(t["items"], 9), t["items"])
+        with self.assertRaises(ValueError):
+            pipeline3d.top_k_items(t["items"], 0)
+
+    def test_the_corner_nearest_the_sensor_stays_put(self):
+        import pipeline3d
+        # The detector saw a 4 m car 10 m ahead along x; the track's size is 5 m.
+        row = (0, 10.0, 0.0, -1.0, (5.0, 2.0, 1.6), 0.0, False)
+        items = [(0, _box("car", 10.0, 0.0, size=(4.0, 2.0, 1.6)), (10.0, 0.0), 0.0)]
+        got = pipeline3d.anchor_rows([row], items, [np.eye(3)])
+        self.assertAlmostEqual(got[0][1], 10.5)       # near end stays at 8 m, the box grows away
+        self.assertAlmostEqual(got[0][2], 0.0)
+        self.assertEqual(got[0][3:], row[3:])
+        # A gap-filled frame takes the move of the detected frames around it.
+        rows = [(0, 10.0, 0.0, -1.0, (5.0, 2.0, 1.6), 0.0, False),
+                (1, 11.0, 0.0, -1.0, (5.0, 2.0, 1.6), 0.0, True),
+                (2, 12.0, 0.0, -1.0, (5.0, 2.0, 1.6), 0.0, False)]
+        items = [(0, _box("car", 10.0, 0.0, size=(4.0, 2.0, 1.6)), (10.0, 0.0), 0.0),
+                 (2, _box("car", 12.0, 0.0, size=(5.0, 2.0, 1.6)), (12.0, 0.0), 0.0)]
+        got = pipeline3d.anchor_rows(rows, items, [np.eye(3)] * 3)
+        self.assertEqual([round(r[1], 6) for r in got], [10.5, 11.25, 12.0])
+
+    def test_short_low_scoring_tracks(self):
+        import pipeline3d
+        floors = pipeline3d.FLOORS
+        self.assertTrue(pipeline3d.short_low_score({"group": "vehicle", "n": 4, "max": 0.74}, floors))
+        self.assertFalse(pipeline3d.short_low_score({"group": "vehicle", "n": 5, "max": 0.74}, floors))
+        self.assertFalse(pipeline3d.short_low_score({"group": "vehicle", "n": 4, "max": 0.75}, floors))
+        self.assertTrue(pipeline3d.short_low_score({"group": "barrier", "n": 1, "max": 0.59}, floors))
+        self.assertFalse(pipeline3d.short_low_score({"group": "barrier", "n": 1, "max": 0.9},
+                                                    dict(floors, barrier=None)))
+
+    def test_confirm_rows_keep_the_detector_s_frames_only(self):
+        import pipeline3d
+        a, b = _box("car", 0.0, 10.0), _box("car", 0.0, 10.0)
+        items = [(0, a, (0.0, 10.0), 0.0), (2, b, (0.0, 10.0), 0.0)]
+        rows = [(0, 0.0, 10.0, -1.0, (4.5, 1.9, 1.6), 0.0, False),
+                (1, 0.0, 10.0, -1.0, (4.5, 1.9, 1.6), 0.0, True),
+                (2, 0.0, 10.0, -1.0, (4.5, 1.9, 1.6), 0.0, False)]
+        backing = {id(a): (a, True), id(b): (b, False)}
+        self.assertEqual(pipeline3d.confirm_rows(rows, items, backing), rows[:1])
+        with self.assertRaises(ValueError):
+            pipeline3d.confirm_rows(rows, items, {id(a): (a, True)})
+
+    def test_a_track_standing_still_is_written_at_one_centre(self):
+        import pipeline3d
+        boxes = [(k, _box("car", 10.0 + d, 0.0, score=s))
+                 for k, (d, s) in enumerate([(0.0, 0.9), (0.2, 0.5), (-0.1, 0.8), (0.1, 0.7)])]
+        t, poses = self._track(boxes)
+        rows = pipeline3d.track_boxes(t, poses, top_k=None)
+        runs = [rows[:2], rows[2:]]
+        got = pipeline3d.static_runs(runs, rows, t["items"], poses)
+        centre = pipeline3d.standing_centre(t["items"])
+        self.assertEqual([r[1] for run in got for r in run], [float(centre[0])] * 4)
+        self.assertEqual([len(r) for r in got], [2, 2])
+        self.assertEqual([r[3:] for run in got for r in run], [r[3:] for r in rows])
+        # Spread past 0.5 m, or a moving track: the stretches come back as they were.
+        far = [(k, _box("car", 10.0 + d, 0.0)) for k, d in enumerate([0.0, 0.0, 0.0, 1.2])]
+        t2, poses2 = self._track(far)
+        rows2 = pipeline3d.track_boxes(t2, poses2, top_k=None)
+        self.assertIs(pipeline3d.static_runs([rows2], rows2, t2["items"], poses2)[0], rows2)
+        moving = [(k, _box("car", 10.0 + 5.0 * k, 0.0)) for k in range(4)]
+        t3, poses3 = self._track(moving)
+        rows3 = pipeline3d.track_boxes(t3, poses3, top_k=None)
+        runs3 = [rows3]
+        self.assertIs(pipeline3d.static_runs(runs3, rows3, t3["items"], poses3), runs3)
+
+    def test_the_range_once_more(self):
+        import pipeline3d
+
+        def row(k, x, made=False):
+            return (k, x, 0.0, -1.0, (0.5, 2.4, 1.0), 0.0, made)
+        inside = [row(0, 29.0), row(1, 29.5)]
+        self.assertIs(pipeline3d.range_guard([inside], 30.0)[0], inside)
+        got = pipeline3d.range_guard([[row(0, 29.0), row(1, 30.2), row(2, 29.9)]], 30.0)
+        self.assertEqual(got, [[row(0, 29.0)], [row(2, 29.9)]])         # cut in two
+        self.assertEqual(pipeline3d.range_guard([[row(0, 30.3)]], 30.0), [])    # emptied
+        self.assertEqual(pipeline3d.range_guard([[row(0, 30.3), row(1, 29.0, True)]], 30.0), [])
+
+    def test_the_fewest_keyframes(self):
+        import math
+        import pipeline3d
+        line = np.array([[10.0 + k, 0.0, -1.0, 4.5, 1.9, 1.6, 0.0] for k in range(6)])
+        self.assertEqual(pipeline3d.select_keyframes(line), [0, 5])
+        still = np.array([[10.0, 0.0, -1.0, 4.5, 1.9, 1.6, 0.0]] * 6)
+        self.assertEqual(pipeline3d.select_keyframes(still), [0])
+        bend = line.copy()
+        bend[3, 1] = 0.5                       # 0.5 m off the line: over half the 0.3 m tolerance
+        keep = pipeline3d.select_keyframes(bend)
+        self.assertIn(3, keep)
+        rng = np.random.default_rng(81)
+        walk = np.cumsum(rng.normal(0.0, 0.1, (25, 7)), axis=0)
+        self.assertEqual(pipeline3d.select_keyframes(walk, max_bytes=1),
+                         pipeline3d.select_keyframes(walk))
+        self.assertEqual(pipeline3d.KEYFRAME_TOLERANCE,
+                         {"centre": 0.15, "z": 0.15, "side": 0.1, "yaw": 0.5 * math.radians(10.0)})
+
+    def test_close_sparse_ends_with_an_outside_shape_unless_the_job_ends(self):
+        import pipeline3d
+        shapes = [ck.tracked_shape(k, "cuboid", ck.cuboid_3d_points((10.0, 0.0, -1.0), (0.0, 0.0, 0.0),
+                                                                   (4.5, 1.9, 1.6)))
+                  for k in range(3, 7)]
+        got = pipeline3d.close_sparse(shapes, 10)
+        self.assertEqual([(s["frame"], s["outside"]) for s in got], [(3, False), (7, True)])
+        self.assertEqual(got[1]["points"], got[0]["points"])
+        got = pipeline3d.close_sparse(shapes, 7)
+        self.assertEqual([(s["frame"], s["outside"]) for s in got], [(3, False)])
+        with self.assertRaises(ValueError):
+            pipeline3d.close_sparse(shapes[:1] + shapes[2:], 10)
 
 
 if __name__ == "__main__":
