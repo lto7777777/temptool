@@ -62,7 +62,52 @@ sides, the flag's gain is 8.9% (29,427). A timed test with annotators has not be
 
 ### 2026-12-10
 
-- Published `--lidar-bevfusion` (this commit). New files `bevfusion3d.py` and `pipeline3d.py`;
+- Long trucks: measured two fixes and kept both out of the tool (decision: leave `--lidar-bevfusion`
+  as published).
+  - The problem: on job 2801 a parked truck of about 13 m with a box body gets no box with the flag.
+    The detector sees it only as low-scoring construction_vehicle and trailer pieces (0.33, 0.24,
+    0.19), all under the vehicle floor 0.55. The default run splits it into a 4.8 m "Trailer" and a
+    7.3 m "Construction_vehicle", both wrong under the guideline (a box-body truck is a Truck, a towed
+    container is a Trailer; Construction_vehicle is only cranes, excavators, bulldozers, rollers and
+    drilling rigs). On the test half, pre-labels for every large class already cost about as much as
+    drawing from scratch (Truck 2,648 vs 2,625, Trailer 794 vs 766, Bus 498 vs 479,
+    Construction_vehicle 332 vs 328).
+  - Tried (calibration half only): a separate floor for Truck, Bus, Trailer and Construction_vehicle
+    (0.15 to 0.65), and a rule that joins collinear pieces into a Truck head plus a Trailer, into one
+    Truck, or relabels them. With the old values the experiment reproduced 28,218 exactly.
+  - Result: no setting lowered per-track actions below 28,218. Lower floors cut frame-level cost by up
+    to 2.1% but raised per-track actions by up to 0.4%. The only setting that covers the job 2801
+    truck as the guideline asks (floor 0.30, join gap 4 m: Truck 6.0 m + Trailer 8.5 m) needs 142 more
+    actions (+0.5%), raises overlapping pairs from 14 to 24, makes truck pre-labels cost more than
+    drawing (2,142 vs 2,078), and had its gap fitted to that one truck. It was never scored on the
+    test half.
+  - Why it stays off: per-track effort was the deciding measure set before the results; the evidence
+    for the covering setting is one truck; and it would put a checked, published build at risk for a
+    change that measure rejects. A rough box on a 10-15 m vehicle nearly always needs correcting, so
+    the flag leaves long trucks for the annotator. What could change this: the mentor weighting
+    guideline-complete labels above effort, or a timed test with annotators showing rough truck boxes
+    are quicker to fix than to draw.
+  - README: the `--lidar-bevfusion` caveats now say this, and the CVAT interpolation caveat is marked
+    as checked.
+- Tested the whole tool on a local CVAT (v2.82.0), not on the course server. Job 2801's 40 frames
+  went into new point-cloud tasks; the tool pushed into them with `--job ... --push`; every frame was
+  read back with a "Datumaro 3D 1.0" export, which holds CVAT's own box on every frame, including
+  the frames it interpolates between keyframes.
+  - All 20 offline regression cases (every task, not only lidar3d) match their baselines.
+  - Default run: 73 tracks pushed and 73 read back, 620 shapes, `source=auto`. All 620 exported boxes
+    equal the tool's boxes within the export's two-decimal rounding (at most 8 mm, 0.005 rad).
+  - `--lidar-bevfusion`: 47 tracks written as 325 keyframes for 449 boxes. CVAT gives back all 449
+    boxes, none missing and none extra. Rebuilt from the keyframes CVAT read back with the tool's
+    model of CVAT's interpolation (centre and size linear, yaw the short way round, held after the
+    last keyframe), every exported box matches within the export rounding (at most 7 mm, 0.005 rad).
+    So CVAT interpolates 3D cuboid tracks the way the sparse-keyframe count assumes; yaw does not
+    spin across the 0/2-pi boundary.
+  - Against the tool's own per-frame boxes, the interpolated frames differ by up to 0.17 m in centre
+    and 0.017 rad in yaw. That is by design: keyframes are dropped while every frame stays within
+    0.15 m (xy), 0.15 m (z), 0.10 m (each side) and 5 degrees of the detector's box. All 449 boxes are
+    within that tolerance (the worst uses 99% of it).
+  - A full run with the flag (download, detect, push) took 20-32 s for the 40 frames.
+- Published `--lidar-bevfusion` (commit da0fae3). New files `bevfusion3d.py` and `pipeline3d.py`;
   changes to `annotate.py`, `requirements.txt`, `test_geometry.py` and `README.md`. The weights file
   stays local (`models/` is git-ignored).
 - Fixed before publishing, found by running the tests on a clean copy without weights: the early

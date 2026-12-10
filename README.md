@@ -1320,8 +1320,24 @@ Caveats:
   tracks will be slow.
 - The test half had already been looked at before the linking thresholds were chosen, so it
   is no longer an untouched holdout for this choice.
-- The keyframe compression assumes CVAT interpolates rotation the short way round; not yet
-  checked on a CVAT server.
+- The keyframe compression assumes CVAT interpolates the frames between keyframes with centre
+  and size linear and rotation the short way round. Checked on a local CVAT (v2.82.0) on
+  2026-12-10 with job 2801's frames: every one of the 449 boxes CVAT gave back matched that
+  model within the export's rounding (7 mm, 0.005 rad).
+- Long trucks and trailers are the weakest part. The flag often writes no box on them. On job
+  2801 a parked truck of about 13 m with a box body gets none: the detector sees it only as
+  low-scoring construction_vehicle and trailer pieces (0.33, 0.24, 0.19), all under the vehicle
+  floor of 0.55, and never as a truck. On the test half, pre-labels for Truck, Trailer, Bus and
+  Construction_vehicle already cost about as much to fix as drawing them from scratch (Truck
+  2,648 actions against 2,625).
+- Two fixes for that were tried on 2026-12-10 and left out on purpose: a separate, lower floor
+  for large vehicles, and a rule that joins pieces lined up end to end into a Truck head plus a
+  Trailer, as the guideline asks. On the calibration half neither lowered correction actions.
+  The only setting that covers the job 2801 truck (floor 0.30, join gap 4 m) needs 142 more
+  actions (+0.5%) and raises overlapping pairs from 14 to 24, although frame-level cost falls
+  1.6%. Its join gap was fitted to that one truck and it was never scored on the test half. A
+  rough box on a 10-15 m vehicle nearly always needs correcting anyway, so the flag leaves long
+  trucks for the annotator to draw. A timed test with annotators is what could change this.
 
 ## The two cuboid layouts
 
