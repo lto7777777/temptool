@@ -3547,6 +3547,10 @@ def adapter_lidar3d(frames, label_map, a):
                     covered_n += len(run)
                 else:
                     closed = ck.close_track(shapes, total)
+                # Keep detector evidence separate from CVAT's shape schema.
+                if getattr(a, "lidar_scores", None) is not None:
+                    scores = {k: float(box["score"]) for k, box, _, _ in t["items"]}
+                    a.lidar_scores.append({part[b[0]]["index"]: scores.get(b[0]) for b in run})
                 tracks.append(ck.track(label_id, closed))
                 totals[label] = totals.get(label, 0) + 1
                 if label == "Car" and run[0][4][0] >= PICKUP_LENGTH:

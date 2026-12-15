@@ -1447,9 +1447,11 @@ class HarnessArguments(unittest.TestCase):
     def test_localcheck_defines_every_argument_an_adapter_reads(self):
         wanted = self._adapter_arg_reads()
         have = self._localcheck_defines()
-        # joint_ids is read with getattr and a default, so its absence is
-        # the documented offline case rather than a missing flag.
-        missing = sorted(wanted - have - {"joint_ids"})
+        # joint_ids and lidar_scores are read with getattr and a default, so
+        # their absence is the documented offline case rather than a missing
+        # flag. lidar_scores is set only by a caller that wants the per-frame
+        # detector scores (the web demo's local server), never on the command line.
+        missing = sorted(wanted - have - {"joint_ids", "lidar_scores"})
         self.assertEqual(missing, [],
                          "localcheck has no --%s, so any task whose adapter "
                          "reads it crashes after the model has already run"
