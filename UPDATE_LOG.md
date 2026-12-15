@@ -60,6 +60,18 @@ sides, the flag's gain is 8.9% (29,427). A timed test with annotators has not be
 
 ## Log
 
+### 2026-12-15
+
+- Added an opt-in score side channel to the lidar3d adapter (commit bd37363). When the caller sets
+  `a.lidar_scores` to a list, the adapter appends, for every CVAT track it writes, the detector score
+  on each frame of that track (`None` on a frame filled across a missed detection). The command line
+  never sets it, so its output is unchanged. The team's web demo server already used this patch on
+  its own copy of `annotate.py`; carrying it here means a plain copy of this repository no longer
+  breaks the demo's local API.
+- Fixed the test that checks every argument an adapter reads exists in `localcheck`: it now treats
+  `lidar_scores`, like `joint_ids`, as read with a default. The demo's copy of the test failed on
+  this. 680 tests pass; all 20 regression cases match their baselines.
+
 ### 2026-12-10
 
 - Long trucks: measured two fixes and kept both out of the tool (decision: leave `--lidar-bevfusion`
